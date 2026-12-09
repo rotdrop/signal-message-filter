@@ -73,9 +73,8 @@ class NextcloudClient:
 
     def file_id(self, path):
         body = (b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:" '
+                b'xmlns:oc="http://owncloud.org/ns">'
                 b'<d:prop><oc:fileid/></d:prop></d:propfind>')
-        body = body.replace(b"<d:propfind xmlns:d=\"DAV:\"",
-                            b"<d:propfind xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\"")
         _, response = self._request(
             "PROPFIND", self._url(path), data=body,
             headers={"Depth": "0", "Content-Type": "application/xml"},
