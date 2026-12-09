@@ -297,6 +297,7 @@ class SignalMessageFilterDaemon:
                 "quoteAuthor": author,
                 "sender": author,
                 "groupId": group_id,
+                "groupName": replacements["{groupName}"],
                 "senderName": replacements["{senderName}"],
                 "timestamp": timestamp,
                 "timestampText": replacements["{timestamp}"],
@@ -352,21 +353,34 @@ class SignalMessageFilterDaemon:
         if self.jobs:
             self.jobs.put(key, job)
 
-    def _render_transcript_email(self, job, transcript):
-        text = (
-            "Signal voice transcript for {senderName} ({senderId}), sent {timestamp}:\n\n"
-            "{quote}Transcript:\n{transcript}"
-        ).format(
-            senderName=job["senderName"],
-            senderId=job["sender"],
-            timestamp=job["timestampText"],
-            quote=("In reply to the voice message in conversation {}.\n\n".format(
-                job["conversation"]
-            )),
-            transcript=transcript,
+    def _transcript_replacements(self, job):
+        return {
+            "{senderId}": job["sender"] or "",
+            "{senderName}": job["senderName"],
+            "{groupId}": job.get("groupId", ""),
+            "{groupName}": job.get("groupName", ""),
+            "{conversationId}": job["conversation"],
+            "{timestamp}": job["timestampText"],
+            "{timestampRaw}": str(job["timestamp"]),
+            "{quotedAuthorId}": job["quoteAuthor"] or "",
+            "{quotedAuthorName}": job["senderName"],
+            "{quotedMessageId}": str(job["quoteTimestamp"]),
+            "{replyAuthorId}": self.settings.signal_number,
+        }
+
+    def _render_transcript_email(self, job, transcript, replacements):
+        heading = replace_placeholders(self.settings.transcript_body_heading, replacements)
+        quote_heading = replace_placeholders(
+            self.settings.transcript_quote_heading, replacements
+        )
+        text = "\n\n".join(
+            part for part in (heading.strip(), quote_heading.strip(), "Transcript:\n" + transcript)
+            if part
         )
         if self.settings.transcript_mail_signature:
-            text += "\n\n-- \n" + self.settings.transcript_mail_signature
+            text += "\n\n-- \n" + replace_placeholders(
+                self.settings.transcript_mail_signature, replacements
+            )
         return text
 
     def _deliver_transcript(self, key, job, transcript):
@@ -395,11 +409,16 @@ class SignalMessageFilterDaemon:
 
         if not job.get("emailSent") and self.settings.send_mail:
             try:
+                replacements = self._transcript_replacements(job)
                 self.email_sender(
-                    self.settings,
-                    self._render_transcript_email(job, transcript),
+                    replace(self.settings, mail_from=replace_placeholders(
+                        self.settings.mail_from, replacements
+                    )),
+                    self._render_transcript_email(job, transcript, replacements),
                     [],
-                    subject=self.settings.transcript_email_subject,
+                    subject=replace_placeholders(
+                        self.settings.transcript_email_subject, replacements
+                    ),
                 )
                 job["emailSent"] = True
                 if self.jobs:

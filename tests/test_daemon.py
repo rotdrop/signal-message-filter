@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from signal_message_filter.config import Settings
 from signal_message_filter.daemon import SignalMessageFilterDaemon
@@ -155,6 +156,86 @@ class DaemonDeliveryTests(unittest.TestCase):
             self.assertEqual(len(daemon.signal_client.sent), 1)
             self.assertEqual(len(email.calls), 1)
 
+    def test_transcript_email_templates_use_original_message_metadata(self):
+        settings = Settings(
+            signal_number="+123",
+            mail_from="{senderName} <bot@example.com>",
+            transcript_email_subject="Sprachnachricht von {senderName} ({senderId})",
+            transcript_body_heading="Gruppe {groupName} ({groupId}), {timestampRaw}",
+            transcript_quote_heading="Antwort an {quotedAuthorName} ({quotedAuthorId}), "
+                                   "{quotedMessageId}; Bot {replyAuthorId}",
+            transcript_mail_signature="Transkription von {senderName} ({senderId})",
+        )
+        email = FakeEmail()
+        daemon = SignalMessageFilterDaemon(settings, email_sender=email)
+        daemon.signal_client = FakeSignalClient()
+        job = {
+            "target": {"group_id": "group"},
+            "conversation": "group",
+            "groupId": "group",
+            "groupName": "Friends",
+            "sender": "+456",
+            "senderName": "Alice",
+            "timestamp": 1700000000000,
+            "timestampText": "2023-11-14",
+            "quoteTimestamp": 1700000000000,
+            "quoteAuthor": "+456",
+            "index": 1,
+            "count": 1,
+            "signalSent": False,
+            "emailSent": False,
+        }
+        daemon._deliver_transcript("job", job, "Hallo")
+
+        args, kwargs = email.calls[0]
+        self.assertEqual(args[0].mail_from, "Alice <bot@example.com>")
+        self.assertEqual(kwargs["subject"], "Sprachnachricht von Alice (+456)")
+        self.assertEqual(
+            args[1],
+            "Gruppe Friends (group), 1700000000000\n\n"
+            "Antwort an Alice (+456), 1700000000000; Bot +123\n\n"
+            "Transcript:\nHallo\n\n-- \nTranskription von Alice (+456)",
+        )
+        self.assertEqual(daemon.signal_client.sent[0]["quote_author"], "+456")
+
+        # Existing pending jobs lack groupName; they must remain deliverable.
+        del job["groupName"]
+        replacements = daemon._transcript_replacements(job)
+        self.assertEqual(replacements["{groupName}"], "")
+
+    def test_group_name_is_persisted_with_voice_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            attachments = Path(directory) / "attachments"
+            attachments.mkdir()
+            (attachments / "voice").write_bytes(b"audio")
+            settings = Settings(
+                signal_number="+123",
+                signal_data_path=directory,
+                send_mail=False,
+                transcription_enabled=True,
+                spool_dir=str(Path(directory) / "spool"),
+                state_file=str(Path(directory) / "jobs.json"),
+            )
+            jobs = JobStore(settings.state_file)
+            daemon = SignalMessageFilterDaemon(settings, jobs=jobs)
+            with patch.object(daemon, "_upload"):
+                daemon.handle_event({
+                    "account": "+123",
+                    "envelope": {
+                        "sourceNumber": "+456",
+                        "sourceName": "Alice",
+                        "dataMessage": {
+                            "timestamp": 1700000000000,
+                            "groupInfo": {"groupId": "group", "groupName": "Friends"},
+                            "attachments": [{
+                                "id": "voice", "contentType": "audio/ogg",
+                                "isVoiceNote": True,
+                            }],
+                        },
+                    },
+                })
+            restored = JobStore(settings.state_file)
+            self.assertEqual(restored.jobs["1700000000000-voice"]["groupName"], "Friends")
 
 if __name__ == "__main__":
     unittest.main()

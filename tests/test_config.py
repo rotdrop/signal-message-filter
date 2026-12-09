@@ -7,6 +7,35 @@ from signal_message_filter.config import ConfigurationError, load_settings
 
 
 class ConfigTests(unittest.TestCase):
+    def test_reply_template_decodes_unicode_without_corrupting_utf8(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.ini"
+            path.write_text(
+                "[SIGNAL]\nsignalnumber = +123\n"
+                "[SWITCHES]\nsendmail = False\n"
+                "[REPLY]\n"
+                r"template = \U0001f399\ufe0f Grüße\\name\n{transcript}" "\n"
+                "bodyheading = Nachricht von {senderName}\n"
+                "quoteheading = Antwort an {quotedAuthorId}\n",
+                encoding="utf-8",
+            )
+            settings = load_settings(path)
+            self.assertEqual(settings.reply_template, "🎙️ Grüße\\name\n{transcript}")
+            self.assertEqual(settings.transcript_body_heading, "Nachricht von {senderName}")
+            self.assertEqual(settings.transcript_quote_heading, "Antwort an {quotedAuthorId}")
+
+    def test_invalid_unicode_escape_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.ini"
+            path.write_text(
+                "[SIGNAL]\nsignalnumber = +123\n"
+                "[SWITCHES]\nsendmail = False\n"
+                "[REPLY]\n" r"template = \U00110000" "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigurationError, "invalid Unicode escape"):
+                load_settings(path)
+
     def test_email_only_does_not_require_nextcloud(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.ini"

@@ -30,6 +30,19 @@ even when transcription is disabled; the separate transcript email keeps its
 own `[REPLY] emailsubject`. If signal-cli does not provide `isVoiceNote`,
 audio attachments without a filename are treated as voice notes.
 
+For transcript emails, `[REPLY] emailsubject`, `bodyheading`, `quoteheading`
+and `mailsignature` support `{senderName}`, `{senderId}`, `{groupName}`,
+`{groupId}`, `{timestamp}`, `{timestampRaw}`, `{quotedAuthorName}`,
+`{quotedAuthorId}` and `{quotedMessageId}`. Here sender and quote refer to
+the original voice message; `{conversationId}` identifies its conversation
+and `{replyAuthorId}` identifies the local Signal account. The same values
+are available in `[MAIL] mailfrom` for transcript emails. Set a heading
+empty to omit it. Jobs queued by an older version have no stored group name.
+
+`[REPLY] template` controls the Signal reply and accepts `{transcript}`,
+`{part}`, `{index}`, `{count}`, literal UTF-8, `\n`, `\uXXXX` and `\UXXXXXXXX`
+escapes. Use `\\` for a literal backslash.
+
 ## Features
 
 - Forwards text and attachments to SMTP immediately.

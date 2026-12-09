@@ -1,5 +1,6 @@
 import configparser
 import os
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Tuple
@@ -9,6 +10,12 @@ DEFAULT_CONFIG_FILE = "$HOME/.config/signal-message-filter/config.ini"
 DEFAULT_STATE_FILE = "$HOME/.local/state/signal-message-filter/jobs.json"
 DEFAULT_SPOOL_DIR = "$HOME/.local/state/signal-message-filter/spool"
 DEFAULT_RPC_SOCKET = "$XDG_RUNTIME_DIR/signal-cli/socket"
+DEFAULT_TRANSCRIPT_HEADING = (
+    "Signal voice transcript for {senderName} ({senderId}), sent {timestamp}:"
+)
+DEFAULT_TRANSCRIPT_QUOTE_HEADING = (
+    "In reply to the voice message in conversation {conversationId}."
+)
 
 
 class ConfigurationError(Exception):
@@ -51,6 +58,8 @@ class Settings:
     quote: bool = True
     reply_template: str = "Voice transcript{part}:\n{transcript}"
     transcript_email_subject: str = "Signal voice transcript"
+    transcript_body_heading: str = DEFAULT_TRANSCRIPT_HEADING
+    transcript_quote_heading: str = DEFAULT_TRANSCRIPT_QUOTE_HEADING
     transcript_mail_signature: str = ""
     failure_text: str = ""
 
@@ -86,6 +95,26 @@ def _password(section, config_path):
                 "Cannot read password file: {}".format(error)
             ) from error
     return password
+
+
+def _decode_reply_template(template):
+    def decode(match):
+        escape = match.group(1)
+        if escape == "\\":
+            return "\\"
+        if escape == "n":
+            return "\n"
+        if escape in ("u", "U"):
+            raise ValueError("invalid Unicode escape in [REPLY] template")
+        try:
+            codepoint = int(escape[1:], 16)
+            if 0xD800 <= codepoint <= 0xDFFF:
+                raise ValueError("surrogate code point")
+            return chr(codepoint)
+        except ValueError as error:
+            raise ValueError("invalid Unicode escape in [REPLY] template") from error
+
+    return re.sub(r"\\(\\|n|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[uU])", decode, template)
 
 
 def load_settings(config_file=None, signal_account=None):
@@ -179,8 +208,12 @@ def load_settings(config_file=None, signal_account=None):
             include_own=signal.getboolean("includeown", fallback=True),
             include_groups=signal.getboolean("includegroups", fallback=True),
             quote=reply.getboolean("quote", fallback=True),
-            reply_template=reply.get("template", "Voice transcript{part}:\n{transcript}").replace("\\n", "\n"),
+            reply_template=_decode_reply_template(
+                reply.get("template", "Voice transcript{part}:\n{transcript}")
+            ),
             transcript_email_subject=reply.get("emailsubject", "Signal voice transcript"),
+            transcript_body_heading=reply.get("bodyheading", DEFAULT_TRANSCRIPT_HEADING),
+            transcript_quote_heading=reply.get("quoteheading", DEFAULT_TRANSCRIPT_QUOTE_HEADING),
             transcript_mail_signature=reply.get("mailsignature", ""),
             failure_text=reply.get("failuretext", "").replace("\\n", "\n"),
             delete_attachments=switches.getboolean("deleteattachments", fallback=False),
