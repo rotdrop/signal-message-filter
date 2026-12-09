@@ -23,6 +23,13 @@ Email forwarding and transcription are independently optional. Set
 `[SWITCHES] sendmail` and `transcription` accordingly. Transcription requires
 explicit opt-in because voice data leaves Signal's end-to-end encryption.
 
+For a different subject on original messages containing a voice note, set
+`[MAIL] mailsubjectvoice`. It supports the same placeholders as `mailsubject`,
+such as `{senderName}`. If unset or empty, `mailsubject` is used. This works
+even when transcription is disabled; the separate transcript email keeps its
+own `[REPLY] emailsubject`. If signal-cli does not provide `isVoiceNote`,
+audio attachments without a filename are treated as voice notes.
+
 ## Features
 
 - Forwards text and attachments to SMTP immediately.

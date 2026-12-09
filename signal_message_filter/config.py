@@ -28,6 +28,7 @@ class Settings:
     send_mail: bool = True
     mail_from: str = ""
     mail_subject: str = "New Signal message"
+    mail_subject_voice: str = ""
     recipients: str = ""
     smtp_server: str = ""
     smtp_port: int = 587
@@ -158,6 +159,7 @@ def load_settings(config_file=None, signal_account=None):
             send_mail=send_mail,
             mail_from=mail.get("mailfrom", ""),
             mail_subject=mail.get("mailsubject", "New Signal message"),
+            mail_subject_voice=mail.get("mailsubjectvoice", "") or "",
             recipients=mail.get("addr_list", ""),
             smtp_server=mail.get("smtpserver", ""),
             smtp_port=int(mail.get("smtpport", "587")),

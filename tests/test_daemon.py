@@ -24,6 +24,56 @@ class FakeEmail:
 
 
 class DaemonDeliveryTests(unittest.TestCase):
+    def test_voice_subject_selection_and_fallback(self):
+        cases = [
+            ("voice flag", [{"id": "a", "size": 1, "contentType": "audio/ogg",
+                             "isVoiceNote": True}], "Voice from Alice", "Voice from {senderName}"),
+            ("mixed", [{"id": "a", "size": 1, "contentType": "image/png"},
+                       {"id": "b", "size": 1, "contentType": "audio/ogg",
+                        "isVoiceNote": True}], "Voice from Alice", "Voice from {senderName}"),
+            ("legacy voice", [{"id": "a", "size": 1, "contentType": "audio/ogg"}],
+             "Voice from Alice", "Voice from {senderName}"),
+            ("named audio", [{"id": "a", "size": 1, "contentType": "audio/ogg",
+                              "filename": "song.ogg"}], "Message from Alice", "Voice from {senderName}"),
+            ("explicit non-voice", [{"id": "a", "size": 1, "contentType": "audio/ogg",
+                                     "isVoiceNote": False}], "Message from Alice", "Voice from {senderName}"),
+            ("non-audio flag", [{"id": "a", "size": 1, "contentType": "image/png",
+                                 "isVoiceNote": True}], "Message from Alice", "Voice from {senderName}"),
+            ("text", [], "Message from Alice", "Voice from {senderName}"),
+            ("fallback", [{"id": "a", "size": 1, "contentType": "audio/ogg",
+                           "isVoiceNote": True}], "Message from Alice", ""),
+        ]
+        for label, attachments, expected, voice_subject in cases:
+            with self.subTest(label=label):
+                settings = Settings(
+                    signal_number="+123",
+                    mail_subject="Message from {senderName}",
+                    mail_subject_voice=voice_subject,
+                    transcribe="audio",
+                )
+                email = FakeEmail()
+                daemon = SignalMessageFilterDaemon(settings, email_sender=email)
+                daemon.handle_event({
+                    "account": "+123",
+                    "envelope": {
+                        "sourceNumber": "+456",
+                        "sourceName": "Alice",
+                        "dataMessage": {
+                            "timestamp": 1700000000000,
+                            "attachments": attachments,
+                        },
+                    },
+                })
+                self.assertEqual(email.calls[0][0][0].mail_subject, expected)
+
+    def test_voice_only_transcription_respects_normalized_filename(self):
+        daemon = SignalMessageFilterDaemon(Settings(signal_number="+123"))
+        audio = daemon._attachment({
+            "id": "audio", "size": 1, "contentType": "audio/ogg",
+            "filename": "song.ogg",
+        })
+        self.assertFalse(daemon._is_audio(audio))
+
     def test_original_email_expands_sender_and_subject_templates(self):
         settings = Settings(
             signal_number="+123",

@@ -19,6 +19,7 @@ class ConfigTests(unittest.TestCase):
                 "[MAIL]\n"
                 "mailfrom = from@example.com\n"
                 "mailsubject = Signal\n"
+                "mailsubjectvoice = Voice from {senderName}\n"
                 "addr_list = to@example.com\n"
                 "smtpserver = smtp.example.com\n",
                 encoding="utf-8",
@@ -26,6 +27,7 @@ class ConfigTests(unittest.TestCase):
             settings = load_settings(str(path))
             self.assertTrue(settings.send_mail)
             self.assertFalse(settings.transcription_enabled)
+            self.assertEqual(settings.mail_subject_voice, "Voice from {senderName}")
 
     def test_transcription_only_does_not_require_mail(self):
         with tempfile.TemporaryDirectory() as directory:

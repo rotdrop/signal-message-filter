@@ -33,6 +33,14 @@ def _valid_attachment_id(value):
     )
 
 
+def _is_voice_note(attachment):
+    if not (attachment.get("contentType") or "").lower().startswith("audio/"):
+        return False
+    if "isVoiceNote" in attachment:
+        return bool(attachment["isVoiceNote"])
+    return not (attachment.get("filename") or attachment.get("fileName"))
+
+
 def _extension(content_type, attachment_id):
     _, extension = os.path.splitext(attachment_id)
     if extension:
@@ -119,9 +127,7 @@ class SignalMessageFilterDaemon:
             return False
         if self.settings.transcribe == "audio":
             return True
-        if "isVoiceNote" in attachment:
-            return bool(attachment["isVoiceNote"])
-        return not attachment.get("filename")
+        return _is_voice_note(attachment)
 
     def _attachment(self, raw):
         identifier = raw.get("id")
@@ -225,13 +231,18 @@ class SignalMessageFilterDaemon:
         )
         if self.settings.send_mail:
             try:
+                subject = self.settings.mail_subject
+                if self.settings.mail_subject_voice and any(
+                    _is_voice_note(item) for item in data.get("attachments") or []
+                ):
+                    subject = self.settings.mail_subject_voice
                 mail_settings = replace(
                     self.settings,
                     mail_from=replace_placeholders(
                         self.settings.mail_from, replacements
                     ),
                     mail_subject=replace_placeholders(
-                        self.settings.mail_subject, replacements
+                        subject, replacements
                     ),
                 )
                 self.email_sender(
