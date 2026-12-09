@@ -389,8 +389,12 @@ class SignalMessageFilterDaemon:
         quote_heading = replace_placeholders(
             self.settings.transcript_quote_heading, replacements
         )
+        transcript_heading = replace_placeholders(
+            self.settings.transcript_text_heading, replacements
+        ).strip()
+        transcript_text = "\n".join(filter(None, (transcript_heading, transcript)))
         text = "\n\n".join(
-            part for part in (heading.strip(), quote_heading.strip(), "Transcript:\n" + transcript)
+            part for part in (heading.strip(), quote_heading.strip(), transcript_text)
             if part
         )
         if self.settings.transcript_mail_signature:

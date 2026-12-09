@@ -7,6 +7,18 @@ from signal_message_filter.config import ConfigurationError, load_settings
 
 
 class ConfigTests(unittest.TestCase):
+    def test_transcript_heading_defaults_and_can_be_omitted(self):
+        for option, expected in (("", "Transcript:"), ("transcriptheading =\n", "")):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.ini"
+                path.write_text(
+                    "[SIGNAL]\nsignalnumber = +123\n"
+                    "[SWITCHES]\nsendmail = False\n"
+                    "[REPLY]\n" + option,
+                    encoding="utf-8",
+                )
+                self.assertEqual(load_settings(path).transcript_text_heading, expected)
+
     def test_reply_template_decodes_unicode_without_corrupting_utf8(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.ini"
@@ -16,13 +28,15 @@ class ConfigTests(unittest.TestCase):
                 "[REPLY]\n"
                 r"template = \U0001f399\ufe0f Grüße\\name\n{transcript}" "\n"
                 "bodyheading = Nachricht von {senderName}\n"
-                "quoteheading = Antwort an {quotedAuthorId}\n",
+                "quoteheading = Antwort an {quotedAuthorId}\n"
+                "transcriptheading = Transkription von {senderName}:\n",
                 encoding="utf-8",
             )
             settings = load_settings(path)
             self.assertEqual(settings.reply_template, "🎙️ Grüße\\name\n{transcript}")
             self.assertEqual(settings.transcript_body_heading, "Nachricht von {senderName}")
             self.assertEqual(settings.transcript_quote_heading, "Antwort an {quotedAuthorId}")
+            self.assertEqual(settings.transcript_text_heading, "Transkription von {senderName}:")
 
     def test_invalid_unicode_escape_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:

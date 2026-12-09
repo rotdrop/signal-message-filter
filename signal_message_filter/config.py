@@ -60,6 +60,7 @@ class Settings:
     transcript_email_subject: str = "Signal voice transcript"
     transcript_body_heading: str = DEFAULT_TRANSCRIPT_HEADING
     transcript_quote_heading: str = DEFAULT_TRANSCRIPT_QUOTE_HEADING
+    transcript_text_heading: str = "Transcript:"
     transcript_mail_signature: str = ""
     failure_text: str = ""
 
@@ -214,6 +215,7 @@ def load_settings(config_file=None, signal_account=None):
             transcript_email_subject=reply.get("emailsubject", "Signal voice transcript"),
             transcript_body_heading=reply.get("bodyheading", DEFAULT_TRANSCRIPT_HEADING),
             transcript_quote_heading=reply.get("quoteheading", DEFAULT_TRANSCRIPT_QUOTE_HEADING),
+            transcript_text_heading=reply.get("transcriptheading", "Transcript:"),
             transcript_mail_signature=reply.get("mailsignature", ""),
             failure_text=reply.get("failuretext", "").replace("\\n", "\n"),
             delete_attachments=switches.getboolean("deleteattachments", fallback=False),

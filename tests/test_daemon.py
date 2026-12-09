@@ -231,6 +231,30 @@ class DaemonDeliveryTests(unittest.TestCase):
         )
         self.assertEqual(daemon.signal_client.sent[0]["quote_author"], "+456")
 
+    def test_transcript_heading_is_configurable_or_empty(self):
+        job = {
+            "sender": "+456", "senderName": "Alice",
+            "conversation": "+456", "timestamp": 1700000000000,
+            "timestampText": "2023-11-14", "quoteAuthor": "+456",
+            "quoteTimestamp": 1700000000000,
+        }
+        for heading, expected in (
+            ("Transkription von {senderName}:", "Transkription von Alice:\nHallo"),
+            ("", "Hallo"),
+        ):
+            with self.subTest(heading=heading):
+                settings = Settings(
+                    signal_number="+123", transcript_body_heading="",
+                    transcript_quote_heading="", transcript_text_heading=heading,
+                )
+                daemon = SignalMessageFilterDaemon(settings)
+                self.assertEqual(
+                    daemon._render_transcript_email(
+                        job, "Hallo", daemon._transcript_replacements(job)
+                    ),
+                    expected,
+                )
+
     def test_group_name_is_persisted_with_voice_job(self):
         with tempfile.TemporaryDirectory() as directory:
             attachments = Path(directory) / "attachments"
