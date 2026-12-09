@@ -4,6 +4,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sqlite3
 import time
 import uuid
 from dataclasses import replace
@@ -26,6 +27,40 @@ AUDIO_EXTENSIONS = {
 
 def _safe(value):
     return re.sub(r"[^A-Za-z0-9_-]", "_", str(value))
+
+
+def _header(headers, name):
+    return next((value for key, value in headers.items() if key.lower() == name.lower()), None)
+
+
+def _references(references, message_id):
+    ids = re.findall(r"<[^<>\s]+>", references or "")
+    ids.append(message_id)
+    if len(ids) > 20:
+        ids = ids[:1] + ids[-19:]
+    return " ".join(ids)
+
+
+def _identities(event, data, target, source, account):
+    envelope = event.get("envelope") or {}
+    if source == "receive":
+        authors = {envelope.get(key) for key in ("sourceNumber", "sourceUuid", "source")}
+        peers = authors
+    else:
+        authors = {account}
+        envelope_authors = {envelope.get(key) for key in ("sourceNumber", "sourceUuid", "source")}
+        if account in envelope_authors:
+            authors.update(envelope_authors)
+        peers = {data.get(key) for key in ("destinationNumber", "destinationUuid", "destination")}
+    authors.discard(None)
+    authors.discard("")
+    if target.get("group_id"):
+        conversations = {"group:" + target["group_id"]}
+    elif target.get("note_to_self"):
+        conversations = {"note-to-self"}
+    else:
+        conversations = {"direct:" + peer for peer in peers if peer}
+    return conversations, authors
 
 
 def _valid_attachment_id(value):
@@ -52,7 +87,8 @@ def _extension(content_type, attachment_id):
 
 class SignalMessageFilterDaemon:
     def __init__(self, settings, nextcloud=None, jobs=None,
-                 client_factory=None, email_sender=send_email, clock=time.time):
+                 client_factory=None, email_sender=send_email, clock=time.time,
+                 history=None):
         self.settings = settings
         self.nextcloud = nextcloud
         self.jobs = jobs
@@ -61,6 +97,7 @@ class SignalMessageFilterDaemon:
         )
         self.email_sender = email_sender
         self.clock = clock
+        self.history = history
         self.signal_client = None
         self.warned_accounts = set()
         self.folders_ready = False
@@ -110,7 +147,9 @@ class SignalMessageFilterDaemon:
                 return None
             target = {"group_id": group_id}
             conversation_id = group_id
-        elif peer and peer != self.settings.signal_number:
+        elif (peer and peer != self.settings.signal_number
+              and not (source == "sync" and data.get("destinationUuid")
+                       and data["destinationUuid"] == envelope.get("sourceUuid"))):
             if peer in self.settings.exclude_conversations:
                 return None
             target = {"recipient": peer}
@@ -236,17 +275,47 @@ class SignalMessageFilterDaemon:
         )
         original_message_id = None
         original_email_sent = False
+        original_references = ""
         if self.settings.send_mail:
-            try:
-                if audio:
-                    original_message_id = next(
-                        (value for name, value in headers.items()
-                         if name.lower() == "message-id"),
-                        None,
+            original_message_id = _header(headers, "Message-ID")
+            if not original_message_id:
+                original_message_id = make_msgid()
+                headers = {name: value for name, value in headers.items()
+                           if name.lower() != "message-id"}
+                headers["Message-ID"] = original_message_id
+            conversations, authors = _identities(
+                event, data, target, source, self.settings.signal_number
+            )
+            quote = data.get("quote") or {}
+            quote_authors = ({quote["authorUuid"]} if quote.get("authorUuid") else {
+                quote.get(key) for key in ("authorNumber", "author") if quote.get(key)
+            })
+            quote_group = quote.get("groupId")
+            if (self.history is not None and quote.get("id") and quote_authors
+                    and (not quote_group or quote_group == group_id)):
+                peer_uuid = ((event.get("envelope") or {}).get("sourceUuid")
+                             if source == "receive" else data.get("destinationUuid"))
+                lookup_conversations = (
+                    {"direct:" + peer_uuid}
+                    if target.get("recipient") and peer_uuid else conversations
+                )
+                try:
+                    parent = self.history.find(
+                        self.settings.signal_number, quote["id"], lookup_conversations, quote_authors
                     )
-                    if not original_message_id:
-                        original_message_id = make_msgid()
-                        headers["Message-ID"] = original_message_id
+                except sqlite3.Error as error:
+                    log.error("Cannot look up email threading history: %s", error)
+                    parent = None
+                if parent:
+                    parent_id, parent_references = parent
+                    configured_reply = _header(headers, "In-Reply-To")
+                    if configured_reply is None:
+                        headers["In-Reply-To"] = parent_id
+                    if (_header(headers, "References") is None
+                            and (configured_reply is None or configured_reply == parent_id)):
+                        headers["References"] = _references(parent_references, parent_id)
+            original_references = _header(headers, "References") or ""
+            try:
                 subject = self.settings.mail_subject
                 if self.settings.mail_subject_voice and any(
                     _is_voice_note(item) for item in data.get("attachments") or []
@@ -267,6 +336,14 @@ class SignalMessageFilterDaemon:
                 original_email_sent = True
             except Exception as error:
                 log.error("Cannot forward original message: %s", error)
+            if original_email_sent and self.history is not None:
+                try:
+                    self.history.put(
+                        self.settings.signal_number, timestamp, conversations, authors,
+                        original_message_id, original_references,
+                    )
+                except sqlite3.Error as error:
+                    log.error("Cannot save email threading history: %s", error)
 
         if self.settings.autoreply and not self.settings.no_autoreply:
             try:
@@ -321,6 +398,7 @@ class SignalMessageFilterDaemon:
                 "count": count,
                 "originalEmailSent": original_email_sent,
                 "originalMessageId": original_message_id,
+                "originalReferences": original_references,
                 "transcriptMessageId": make_msgid(),
                 "signalSent": False,
                 "emailSent": False,
@@ -437,7 +515,9 @@ class SignalMessageFilterDaemon:
                     headers["Message-ID"] = job["transcriptMessageId"]
                 if job.get("originalMessageId"):
                     headers["In-Reply-To"] = job["originalMessageId"]
-                    headers["References"] = job["originalMessageId"]
+                    headers["References"] = _references(
+                        job.get("originalReferences", ""), job["originalMessageId"]
+                    )
                 self.email_sender(
                     replace(self.settings, mail_from=replace_placeholders(
                         self.settings.mail_from, replacements

@@ -1,6 +1,7 @@
 import argparse
 import logging
 import smtplib
+import sqlite3
 import sys
 
 from . import __version__
@@ -12,6 +13,7 @@ from .config import (
 )
 from .daemon import SignalMessageFilterDaemon
 from .email import send_email
+from .history import MessageHistory
 from .jobs import JobStore
 from .jsonrpc_client import SignalRpcError
 from .nextcloud import NextcloudClient, NextcloudError
@@ -94,11 +96,17 @@ def main(argv=None):
     logging.getLogger(__name__).info(
         "signal-message-filter v%s starting", __version__
     )
+    history = None
     try:
-        SignalMessageFilterDaemon(settings, nextcloud, jobs).run()
-    except (OSError, SignalRpcError) as error:
+        if settings.send_mail:
+            history = MessageHistory(settings.history_file, settings.history_retention_days)
+        SignalMessageFilterDaemon(settings, nextcloud, jobs, history=history).run()
+    except (OSError, sqlite3.Error, SignalRpcError) as error:
         print("signal-message-filter: {}".format(error), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 0
+    finally:
+        if history is not None:
+            history.close()
     return 0

@@ -46,14 +46,27 @@ above the transcript.
 voice-message author). It also accepts literal UTF-8, `\n`, `\uXXXX` and
 `\UXXXXXXXX` escapes. Use `\\` for a literal backslash.
 
-When email and transcription are enabled, the original email receives a
-`Message-ID` and transcript emails reference it in `In-Reply-To` and
-`References`. Multiple transcripts reference the same original. If
-`[HEADERS]` supplies a `Message-ID`, that value is used instead; it must
-be unique for each original message. Existing queued jobs without an
-original email ID cannot be threaded this way. Thread display depends on
-the mail client. If the original SMTP submission fails, the transcript may
-reference an email that was not delivered.
+Forwarded messages receive a `Message-ID`. Signal replies are threaded using
+`In-Reply-To` and `References` when the quoted message was previously forwarded
+and its identity can be matched. The SQLite database at `[STATE] historyfile`
+stores message identifiers and reference chains, not message content.
+`historyretentiondays` defaults to 0 (keep indefinitely); a positive value
+removes entries that many days after forwarding. Replies to expired, missed,
+excluded or unidentifiable messages are sent without inferred thread headers.
+SQLite reuses freed space but does not automatically shrink the database or
+guarantee secure erasure of expired entries; IDs can also remain in newer
+messages' reference chains. Chains are limited to the root and 19 recent IDs.
+The history cannot reconstruct emails forwarded before this feature was enabled.
+When Signal provides UUIDs, matching prefers them over phone numbers; if the
+necessary identifier was not recorded, threading may not be possible.
+
+Transcript emails also reference their original email, including its reference
+chain. Multiple transcripts reference the same original. Explicit `[HEADERS]`
+values take precedence for forwarded messages; a configured `Message-ID` must
+be unique for each original message. Existing queued jobs without an original
+email ID cannot be threaded this way. Thread display depends on the mail client.
+If the original SMTP submission fails, the transcript may reference an email
+that was not delivered.
 
 ## Features
 
@@ -96,6 +109,8 @@ signal-message-filter --check-nextcloud
 ## Security and limitations
 
 Restrict the signal-cli socket and the spool/state directories to trusted users.
+The message history contains Signal identifiers and email message IDs; its
+database is created with owner-only permissions.
 SMTP and Nextcloud transport/privacy requirements remain deployment decisions.
 There is no replay for missed Unix-socket notifications. Own-device sends follow
 signal-cli notification limitations. A crash or lost acknowledgement after an
