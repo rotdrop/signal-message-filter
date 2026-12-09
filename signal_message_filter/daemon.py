@@ -258,7 +258,8 @@ class SignalMessageFilterDaemon:
         if quote.get("text"):
             rendered_quote = (
                 replace_placeholders(self.settings.quote_heading, replacements).strip()
-                + "\n> " + quote["text"] + "\n\n"
+                + "\n" + "\n".join("> " + line for line in quote["text"].splitlines())
+                + "\n\n"
             )
         text = (
             replace_placeholders(self.settings.body_heading, replacements).strip()

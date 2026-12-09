@@ -62,6 +62,9 @@ The history cannot reconstruct emails forwarded before this feature was enabled.
 When Signal provides UUIDs, matching prefers them over phone numbers; if the
 necessary identifier was not recorded, threading may not be possible.
 
+Quoted Signal text is prefixed with `> ` on every line, including blank lines,
+so multiline transcripts remain separate from the reply text in email.
+
 For forwarded-message quote headings, `{quotedAuthorName}` uses, in order:
 a matching `[CONTACTS]` override (phone number or UUID), a signal-cli contact
 name or profile name, the current sender's resolved name when the quote
