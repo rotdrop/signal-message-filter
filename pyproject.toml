@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "signal-message-filter"
+version = "0.1.0"
+description = "Forward Signal messages by email and optionally transcribe voice messages"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "AGPL-3.0-or-later"
+
+[project.optional-dependencies]
+email = ["python-magic"]
+
+[project.scripts]
+signal-message-filter = "signal_message_filter.cli:main"
+
+[tool.setuptools]
+packages = ["signal_message_filter"]
+
+[tool.setuptools.data-files]
+"share/signal-message-filter" = ["config_default.ini"]

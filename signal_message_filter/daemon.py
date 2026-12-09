@@ -1,0 +1,500 @@
+import datetime
+import logging
+import mimetypes
+import os
+import re
+import shutil
+import time
+import uuid
+
+from .email import send_email
+from .jsonrpc_client import SignalRpcClient, SignalRpcError, SignalRpcResponseError
+from .nextcloud import NextcloudError
+from .time_utils import local_timezone, replace_placeholders
+
+
+log = logging.getLogger(__name__)
+AUDIO_EXTENSIONS = {
+    "audio/aac": ".aac", "audio/amr": ".amr", "audio/flac": ".flac",
+    "audio/m4a": ".m4a", "audio/mp4": ".m4a", "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg", "audio/opus": ".opus", "audio/wav": ".wav",
+    "audio/webm": ".webm", "audio/x-wav": ".wav",
+}
+
+
+def _safe(value):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(value))
+
+
+def _valid_attachment_id(value):
+    return isinstance(value, str) and value not in ("", ".", "..") and not any(
+        char in value for char in "/\\\0"
+    )
+
+
+def _extension(content_type, attachment_id):
+    _, extension = os.path.splitext(attachment_id)
+    if extension:
+        return extension
+    content_type = content_type.split(";")[0].strip().lower()
+    return AUDIO_EXTENSIONS.get(content_type) or mimetypes.guess_extension(content_type) or ".audio"
+
+
+class SignalMessageFilterDaemon:
+    def __init__(self, settings, nextcloud=None, jobs=None,
+                 client_factory=None, email_sender=send_email, clock=time.time):
+        self.settings = settings
+        self.nextcloud = nextcloud
+        self.jobs = jobs
+        self.client_factory = client_factory or (
+            lambda s: SignalRpcClient(s.rpc_socket, s.signal_number)
+        )
+        self.email_sender = email_sender
+        self.clock = clock
+        self.signal_client = None
+        self.warned_accounts = set()
+        self.folders_ready = False
+
+    def run(self):
+        self.signal_client = self.client_factory(self.settings)
+        log.info("Connected to signal-cli")
+        try:
+            next_poll = 0.0
+            while True:
+                if time.monotonic() >= next_poll:
+                    self.poll()
+                    next_poll = time.monotonic() + self.settings.poll_interval
+                event = self.signal_client.next_event(
+                    max(0.0, next_poll - time.monotonic())
+                )
+                if event is not None:
+                    self.handle_event(event)
+        finally:
+            self.signal_client.close()
+
+    def _message_context(self, event):
+        envelope = event.get("envelope") or {}
+        data = envelope.get("dataMessage")
+        if data:
+            author = (envelope.get("sourceNumber") or envelope.get("sourceUuid")
+                      or envelope.get("source"))
+            peer = author
+            source = "receive"
+        else:
+            data = (envelope.get("syncMessage") or {}).get("sentMessage")
+            if not data:
+                return None
+            author = self.settings.signal_number
+            peer = (data.get("destinationNumber") or data.get("destinationUuid")
+                    or data.get("destination"))
+            source = "sync"
+            if not self.settings.include_own:
+                return None
+
+        if not data or data.get("isEndSession"):
+            return None
+        group = data.get("groupInfo") or {}
+        group_id = group.get("groupId") or ""
+        if group_id:
+            if not self.settings.include_groups or group_id in self.settings.exclude_conversations:
+                return None
+            target = {"group_id": group_id}
+            conversation_id = group_id
+        elif peer and peer != self.settings.signal_number:
+            if peer in self.settings.exclude_conversations:
+                return None
+            target = {"recipient": peer}
+            conversation_id = peer
+        else:
+            target = {"note_to_self": True}
+            conversation_id = "note-to-self"
+        if author in self.settings.exclude_senders:
+            return None
+        return data, target, author, conversation_id, source
+
+    def _is_audio(self, attachment):
+        content_type = (attachment.get("contentType") or "").lower()
+        if not content_type.startswith("audio/"):
+            return False
+        if self.settings.transcribe == "audio":
+            return True
+        if "isVoiceNote" in attachment:
+            return bool(attachment["isVoiceNote"])
+        return not attachment.get("filename")
+
+    def _attachment(self, raw):
+        identifier = raw.get("id")
+        if not _valid_attachment_id(identifier):
+            raise SignalRpcError("Invalid or missing attachment ID")
+        path = os.path.join(self.settings.attachment_path, identifier)
+        attachment = {
+            "file": path,
+            "fileName": raw.get("filename") or "",
+            "contentType": raw.get("contentType") or "application/octet-stream",
+            "size": raw.get("size") if raw.get("size") is not None else os.path.getsize(path),
+        }
+        if "isVoiceNote" in raw:
+            attachment["isVoiceNote"] = raw["isVoiceNote"]
+        return attachment
+
+    def _render_original(self, event, data, author, group_id, timestamp):
+        sender_name = next(
+            (name for number, name in self.settings.contacts if number == author and name),
+            (event.get("envelope") or {}).get("sourceName") or "unknown",
+        )
+        message = data.get("message") or ""
+        sections = [message] if message else []
+        quote = data.get("quote") or {}
+        replacements = {
+            "{senderId}": author or "",
+            "{senderName}": sender_name,
+            "{groupId}": group_id,
+            "{groupName}": (data.get("groupInfo") or {}).get("groupName") or "",
+            "{timestamp}": datetime.datetime.fromtimestamp(
+                timestamp / 1000, local_timezone()
+            ).strftime(self.settings.time_format),
+            "{timestampRaw}": str(timestamp),
+            "{quotedAuthorId}": quote.get("authorNumber") or quote.get("authorUuid") or "",
+            "{quotedAuthorName}": "unknown",
+            "{quotedMessageId}": str(quote.get("id") or ""),
+        }
+        rendered_quote = ""
+        if quote.get("text"):
+            rendered_quote = (
+                replace_placeholders(self.settings.quote_heading, replacements).strip()
+                + "\n> " + quote["text"] + "\n\n"
+            )
+        text = (
+            replace_placeholders(self.settings.body_heading, replacements).strip()
+            + "\n\n" + rendered_quote + "\n\n".join(sections)
+        )
+        if self.settings.mail_signature:
+            text += "\n\n-- \n" + replace_placeholders(
+                self.settings.mail_signature, replacements
+            )
+        headers = {
+            name: replace_placeholders(value, replacements)
+            for name, value in self.settings.headers if value
+        }
+        return text, replacements, headers
+
+    def _spool_attachment(self, attachment, timestamp, index):
+        identifier = attachment["file"].rsplit(os.sep, 1)[-1]
+        content_type = attachment["contentType"]
+        name = "{}-{}-{}{}".format(
+            timestamp, index, _safe(os.path.splitext(identifier)[0]),
+            _extension(content_type, identifier),
+        )
+        directory = os.path.expandvars(os.path.expanduser(self.settings.spool_dir))
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        path = os.path.join(directory, name)
+        shutil.copy2(attachment["file"], path)
+        os.chmod(path, 0o600)
+        return dict(attachment, file=path, fileName=name)
+
+    def handle_event(self, event):
+        account = event.get("account")
+        if account and account != self.settings.signal_number:
+            if account not in self.warned_accounts:
+                log.warning("Ignoring notification for account %s", account)
+                self.warned_accounts.add(account)
+            return
+        if event.get("exception"):
+            log.warning("signal-cli receive error: %s", event["exception"])
+        context = self._message_context(event)
+        if context is None:
+            return
+        data, target, author, conversation_id, source = context
+        timestamp = data.get("timestamp") or (event.get("envelope") or {}).get("timestamp")
+        if not timestamp:
+            log.warning("Ignoring message without timestamp")
+            return
+        group_id = (data.get("groupInfo") or {}).get("groupId") or ""
+
+        attachments = []
+        for raw in data.get("attachments") or []:
+            try:
+                attachments.append(self._attachment(raw))
+            except (SignalRpcError, OSError) as error:
+                log.warning("Cannot stage attachment: %s", error)
+
+        text, replacements, headers = self._render_original(
+            event, data, author, group_id, timestamp
+        )
+        if self.settings.send_mail:
+            try:
+                mail_settings = replacements and self.settings
+                self.email_sender(
+                    mail_settings, text, attachments, headers=headers
+                )
+            except Exception as error:
+                log.error("Cannot forward original message: %s", error)
+
+        if self.settings.autoreply and not self.settings.no_autoreply:
+            try:
+                self.signal_client.send_message(
+                    recipient=target.get("recipient"),
+                    group_id=target.get("group_id"),
+                    note_to_self=target.get("note_to_self", False),
+                    message=self.settings.autoreply,
+                )
+            except SignalRpcResponseError as error:
+                log.error("Cannot send autoreply: %s", error)
+
+        if not self.settings.transcription_enabled:
+            self._delete_originals(attachments)
+            return
+
+        audio = [item for item in attachments if self._is_audio(item)]
+        count = len(audio)
+        for index, attachment in enumerate(audio, start=1):
+            identifier = os.path.basename(attachment["file"])
+            key = "{}-{}".format(timestamp, identifier)
+            if self.jobs is not None and key in self.jobs:
+                continue
+            try:
+                staged = self._spool_attachment(attachment, timestamp, index)
+            except OSError as error:
+                log.error("Cannot stage audio attachment %s: %s", identifier, error)
+                continue
+            job = {
+                "key": key,
+                "originalAttachment": attachment["file"],
+                "audio": staged["file"],
+                "name": staged["fileName"],
+                "contentType": staged["contentType"],
+                "remote": "{}/{}".format(
+                    self.settings.upload_folder.strip("/"), staged["fileName"]
+                ),
+                "uploaded": False,
+                "customId": uuid.uuid4().hex,
+                "created": self.clock(),
+                "target": target,
+                "conversation": conversation_id,
+                "source": source,
+                "quoteTimestamp": timestamp,
+                "quoteAuthor": author,
+                "sender": author,
+                "groupId": group_id,
+                "senderName": replacements["{senderName}"],
+                "timestamp": timestamp,
+                "timestampText": replacements["{timestamp}"],
+                "index": index,
+                "count": count,
+                "originalEmailSent": True if not self.settings.send_mail else None,
+                "signalSent": False,
+                "emailSent": False,
+            }
+            if self.settings.send_mail:
+                job["originalEmailSent"] = True
+            if self.jobs is not None:
+                self.jobs.put(key, job)
+            self._upload(key, job)
+
+    def _ensure_folders(self):
+        if self.nextcloud and not self.folders_ready:
+            self.nextcloud.ensure_folder(self.settings.upload_folder)
+            self.folders_ready = True
+
+    def _upload(self, key, job):
+        if job["uploaded"]:
+            return
+        try:
+            with open(job["audio"], "rb") as stream:
+                data = stream.read()
+            self._ensure_folders()
+            self.nextcloud.upload(job["remote"], data, job["contentType"])
+        except NextcloudError as error:
+            log.warning("Upload of %s failed, will retry: %s", job["remote"], error)
+            return
+        except OSError as error:
+            log.warning("Cannot read staged audio %s: %s", job["audio"], error)
+            return
+        job["uploaded"] = True
+        if self.jobs:
+            self.jobs.put(key, job)
+
+    def _schedule(self, key, job):
+        if "fileId" not in job:
+            job["fileId"] = self.nextcloud.file_id(job["remote"])
+            if self.jobs:
+                self.jobs.put(key, job)
+        tasks = self.nextcloud.find_tasks(job["customId"])
+        if tasks:
+            task = min(tasks, key=lambda item: item["id"])
+        else:
+            task = self.nextcloud.schedule_task(job["fileId"], job["customId"])
+        task_id = task.get("id")
+        if type(task_id) is not int or task_id <= 0:
+            raise NextcloudError("Invalid scheduled task ID")
+        job["taskId"] = task_id
+        if self.jobs:
+            self.jobs.put(key, job)
+
+    def _render_transcript_email(self, job, transcript):
+        text = (
+            "Signal voice transcript for {senderName} ({senderId}), sent {timestamp}:\n\n"
+            "{quote}Transcript:\n{transcript}"
+        ).format(
+            senderName=job["senderName"],
+            senderId=job["sender"],
+            timestamp=job["timestampText"],
+            quote=("In reply to the voice message in conversation {}.\n\n".format(
+                job["conversation"]
+            )),
+            transcript=transcript,
+        )
+        if self.settings.transcript_mail_signature:
+            text += "\n\n-- \n" + self.settings.transcript_mail_signature
+        return text
+
+    def _deliver_transcript(self, key, job, transcript):
+        if not job.get("signalSent"):
+            text = self.settings.reply_template.format(
+                transcript=transcript,
+                part=" ({}/{})".format(job["index"], job["count"]) if job["count"] > 1 else "",
+                index=job["index"],
+                count=job["count"],
+            )
+            try:
+                target = job["target"]
+                self.signal_client.send_message(
+                    recipient=target.get("recipient"),
+                    group_id=target.get("group_id"),
+                    note_to_self=target.get("note_to_self", False),
+                    message=text,
+                    quote_timestamp=job["quoteTimestamp"] if self.settings.quote else None,
+                    quote_author=job["quoteAuthor"] if self.settings.quote else None,
+                )
+                job["signalSent"] = True
+                if self.jobs:
+                    self.jobs.put(key, job)
+            except SignalRpcResponseError as error:
+                log.error("Cannot send transcript for %s: %s", key, error)
+
+        if not job.get("emailSent") and self.settings.send_mail:
+            try:
+                self.email_sender(
+                    self.settings,
+                    self._render_transcript_email(job, transcript),
+                    [],
+                    subject=self.settings.transcript_email_subject,
+                )
+                job["emailSent"] = True
+                if self.jobs:
+                    self.jobs.put(key, job)
+            except Exception as error:
+                log.error("Cannot email transcript for %s: %s", key, error)
+        elif not self.settings.send_mail:
+            job["emailSent"] = True
+
+        if job.get("signalSent") and job.get("emailSent"):
+            job["completed"] = True
+            if self.jobs:
+                self.jobs.put(key, job)
+
+    def _cleanup(self, key, job):
+        if not self.settings.cleanup:
+            if self.jobs:
+                self.jobs.remove(key)
+            return
+        for flag, action in (
+            ("taskDeleted", lambda: self.nextcloud.delete_task(job["taskId"])),
+            ("audioDeleted", lambda: self.nextcloud.delete(job["remote"])),
+        ):
+            if not job.get(flag):
+                try:
+                    action()
+                except NextcloudError as error:
+                    log.warning("Cleanup of %s failed, will retry: %s", key, error)
+                    return
+                job[flag] = True
+                if self.jobs:
+                    self.jobs.put(key, job)
+        try:
+            os.unlink(job["audio"])
+        except FileNotFoundError:
+            pass
+        if self.jobs:
+            self.jobs.remove(key)
+        self._delete_original(job)
+
+    def _delete_original(self, job):
+        if not self.settings.delete_attachments:
+            return
+        original = job.get("originalAttachment")
+        if not original:
+            return
+        try:
+            os.remove(original)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            log.warning("Cannot delete original attachment %s: %s", original, error)
+
+    def _delete_originals(self, attachments):
+        if not self.settings.delete_attachments:
+            return
+        for attachment in attachments:
+            try:
+                os.remove(attachment["file"])
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                log.warning("Cannot delete attachment %s: %s", attachment["file"], error)
+
+    def poll(self):
+        if not self.settings.transcription_enabled or not self.jobs:
+            return
+        for key, job in self.jobs.items():
+            if job.get("completed"):
+                self._cleanup(key, job)
+                continue
+            if job.get("failed"):
+                continue
+            if self.clock() - job["created"] > self.settings.transcript_timeout:
+                job["failed"] = True
+                job["failure"] = "no transcript within {}s".format(
+                    self.settings.transcript_timeout
+                )
+                self.jobs.put(key, job)
+                continue
+            if not job["uploaded"]:
+                self._upload(key, job)
+                if not job["uploaded"]:
+                    continue
+            try:
+                if "taskId" not in job:
+                    self._schedule(key, job)
+                task = self.nextcloud.get_task(job["taskId"])
+            except NextcloudError as error:
+                if error.status == 404 and "taskId" in job:
+                    job["failed"] = True
+                    job["failure"] = "Nextcloud task not found"
+                    self.jobs.put(key, job)
+                else:
+                    log.warning("Cannot process transcription for %s: %s", key, error)
+                continue
+            status = task.get("status")
+            if status in ("STATUS_SCHEDULED", "STATUS_RUNNING"):
+                continue
+            if status in ("STATUS_FAILED", "STATUS_CANCELLED"):
+                job["failed"] = True
+                job["failure"] = "{}: {}".format(
+                    status, task.get("userFacingErrorMessage") or "no details"
+                )
+                self.jobs.put(key, job)
+                continue
+            if status != "STATUS_SUCCESSFUL":
+                continue
+            output = task.get("output")
+            transcript = output.get("output") if isinstance(output, dict) else None
+            if not isinstance(transcript, str) or not transcript.strip():
+                job["failed"] = True
+                job["failure"] = "empty or invalid transcript"
+                self.jobs.put(key, job)
+                continue
+            job["transcript"] = transcript.strip()
+            self.jobs.put(key, job)
+            self._deliver_transcript(key, job, job["transcript"])
