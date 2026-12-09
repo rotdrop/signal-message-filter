@@ -8,6 +8,7 @@ from typing import Tuple
 
 DEFAULT_CONFIG_FILE = "$HOME/.config/signal-message-filter/config.ini"
 DEFAULT_STATE_FILE = "$HOME/.local/state/signal-message-filter/jobs.json"
+DEFAULT_HISTORY_FILE = "$HOME/.local/state/signal-message-filter/message-history.sqlite3"
 DEFAULT_SPOOL_DIR = "$HOME/.local/state/signal-message-filter/spool"
 DEFAULT_RPC_SOCKET = "$XDG_RUNTIME_DIR/signal-cli/socket"
 DEFAULT_TRANSCRIPT_HEADING = (
@@ -66,6 +67,8 @@ class Settings:
 
     delete_attachments: bool = False
     state_file: str = DEFAULT_STATE_FILE
+    history_file: str = DEFAULT_HISTORY_FILE
+    history_retention_days: int = 0
     spool_dir: str = DEFAULT_SPOOL_DIR
     debug: bool = False
     autoreply: str = ""
@@ -220,6 +223,8 @@ def load_settings(config_file=None, signal_account=None):
             failure_text=reply.get("failuretext", "").replace("\\n", "\n"),
             delete_attachments=switches.getboolean("deleteattachments", fallback=False),
             state_file=state.get("statefile", DEFAULT_STATE_FILE),
+            history_file=state.get("historyfile", DEFAULT_HISTORY_FILE),
+            history_retention_days=state.getint("historyretentiondays", fallback=0),
             spool_dir=state.get("spooldir", DEFAULT_SPOOL_DIR),
             debug=switches.getboolean("debug", fallback=False),
             autoreply=other.get("autoreply", ""),
@@ -240,6 +245,8 @@ def load_settings(config_file=None, signal_account=None):
 
     if settings.poll_interval <= 0 or settings.transcript_timeout <= 0:
         raise ConfigurationError("[NEXTCLOUD] pollinterval and timeout must be positive")
+    if settings.history_retention_days < 0:
+        raise ConfigurationError("[STATE] historyretentiondays must not be negative")
     return settings
 
 

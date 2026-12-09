@@ -1,0 +1,293 @@
+import os
+import sqlite3
+import tempfile
+import unittest
+from email import policy
+from email.parser import Parser
+from pathlib import Path
+from unittest.mock import patch
+
+from signal_message_filter.config import ConfigurationError, Settings, load_settings
+from signal_message_filter.daemon import SignalMessageFilterDaemon
+from signal_message_filter.history import MessageHistory
+from signal_message_filter.jobs import JobStore
+
+
+def received(timestamp, number="+456", uuid="alice-uuid", quote=None, group=None):
+    data = {"timestamp": timestamp, "message": "Hello"}
+    if quote:
+        data["quote"] = quote
+    if group:
+        data["groupInfo"] = {"groupId": group}
+    return {
+        "account": "+123",
+        "envelope": {"sourceNumber": number, "sourceUuid": uuid, "dataMessage": data},
+    }
+
+
+def sent(timestamp, quote=None, group=None):
+    data = {
+        "timestamp": timestamp, "message": "Reply",
+        "destinationNumber": "+456", "destinationUuid": "alice-uuid",
+    }
+    if quote:
+        data["quote"] = quote
+    if group:
+        data["groupInfo"] = {"groupId": group}
+    return {
+        "account": "+123",
+        "envelope": {
+            "sourceNumber": "+123", "sourceUuid": "own-uuid",
+            "syncMessage": {"sentMessage": data},
+        },
+    }
+
+
+class HistoryTests(unittest.TestCase):
+    def test_smtp_receives_thread_headers_for_plain_messages(self):
+        messages = []
+
+        class FakeSMTP:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def starttls(self):
+                pass
+
+            def sendmail(self, sender, recipients, text):
+                messages.append(Parser(policy=policy.default).parsestr(text))
+
+            def quit(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+            self.addCleanup(history.close)
+            settings = Settings(
+                signal_number="+123", mail_from="bot@example.org",
+                recipients="user@example.org", smtp_server="smtp.example.org",
+            )
+            daemon = SignalMessageFilterDaemon(settings, history=history)
+            with patch("signal_message_filter.email.smtplib.SMTP", FakeSMTP):
+                daemon.handle_event(received(100))
+                daemon.handle_event(sent(200, {"id": 100, "authorUuid": "alice-uuid"}))
+            root = str(messages[0]["Message-ID"])
+            self.assertEqual(str(messages[1]["In-Reply-To"]), root)
+            self.assertEqual(str(messages[1]["References"]), root)
+            self.assertNotEqual(str(messages[1]["Message-ID"]), root)
+
+    def test_thread_survives_restart_and_handles_aliases_and_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "history.sqlite3")
+            messages = []
+            settings = Settings(signal_number="+123")
+
+            def send(*args, **kwargs):
+                messages.append(kwargs["headers"].copy())
+
+            history = MessageHistory(path)
+            daemon = SignalMessageFilterDaemon(settings, history=history, email_sender=send)
+            daemon.handle_event(received(100))
+            root = messages[-1]["Message-ID"]
+            history.close()
+
+            history = MessageHistory(path)
+            self.addCleanup(history.close)
+            daemon = SignalMessageFilterDaemon(settings, history=history, email_sender=send)
+            daemon.handle_event(sent(200, {"id": 100, "authorUuid": "alice-uuid"}))
+            reply = messages[-1]["Message-ID"]
+            self.assertEqual(messages[-1]["In-Reply-To"], root)
+            self.assertEqual(messages[-1]["References"], root)
+            daemon.handle_event(received(
+                300, quote={"id": 200, "authorUuid": "own-uuid"}
+            ))
+            self.assertEqual(messages[-1]["In-Reply-To"], reply)
+            self.assertEqual(messages[-1]["References"], root + " " + reply)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_missing_ambiguous_and_different_conversation_do_not_thread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+            self.addCleanup(history.close)
+            messages = []
+            daemon = SignalMessageFilterDaemon(
+                Settings(signal_number="+123"), history=history,
+                email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"].copy()),
+            )
+            daemon.handle_event(received(100, group="group-a"))
+            for event in (
+                received(101, quote={"id": 100, "authorUuid": "alice-uuid"}, group="group-b"),
+                received(102, quote={"id": 100, "authorUuid": "unknown"}, group="group-a"),
+                received(106, quote={"id": 100, "authorUuid": "unknown",
+                                     "authorNumber": "+456"}, group="group-a"),
+                received(103, quote={"id": 100, "authorUuid": "alice-uuid",
+                                     "groupId": "group-b"}, group="group-a"),
+                received(104, quote={"id": 999, "authorUuid": "alice-uuid"}, group="group-a"),
+            ):
+                daemon.handle_event(event)
+                self.assertNotIn("In-Reply-To", messages[-1])
+            daemon.handle_event(received(100, group="group-a"))
+            daemon.handle_event(received(
+                105, quote={"id": 100, "authorUuid": "alice-uuid"}, group="group-a"
+            ))
+            self.assertNotIn("In-Reply-To", messages[-1])
+
+    def test_long_reference_chains_keep_root_and_recent_messages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+            self.addCleanup(history.close)
+            messages = []
+            daemon = SignalMessageFilterDaemon(
+                Settings(signal_number="+123"), history=history,
+                email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"].copy()),
+            )
+            daemon.handle_event(received(100))
+            for timestamp in range(101, 123):
+                daemon.handle_event(received(
+                    timestamp, quote={"id": timestamp - 1, "authorUuid": "alice-uuid"}
+                ))
+            references = messages[-1]["References"].split()
+            self.assertEqual(len(references), 20)
+            self.assertEqual(references[0], messages[0]["Message-ID"])
+            self.assertEqual(references[1:], [item["Message-ID"] for item in messages[3:-1]])
+
+    def test_failed_email_is_not_added_to_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+            self.addCleanup(history.close)
+            daemon = SignalMessageFilterDaemon(
+                Settings(signal_number="+123"), history=history,
+                email_sender=lambda *args, **kwargs: None,
+            )
+            with patch.object(daemon, "email_sender", side_effect=OSError("SMTP failed")):
+                with self.assertLogs("signal_message_filter.daemon", level="ERROR"):
+                    daemon.handle_event(received(100))
+            self.assertIsNone(history.find("+123", 100, {"direct:alice-uuid"}, {"alice-uuid"}))
+
+    def test_database_errors_are_logged_without_preventing_forwarding(self):
+        messages = []
+        history = unittest.mock.Mock()
+        history.find.side_effect = sqlite3.OperationalError("locked")
+        history.put.side_effect = sqlite3.OperationalError("locked")
+        daemon = SignalMessageFilterDaemon(
+            Settings(signal_number="+123"), history=history,
+            email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"].copy()),
+        )
+        with self.assertLogs("signal_message_filter.daemon", level="ERROR") as logged:
+            daemon.handle_event(received(200, quote={"id": 100, "authorUuid": "alice-uuid"}))
+        self.assertEqual(len(logged.output), 2)
+        self.assertEqual(len(messages), 1)
+        self.assertNotIn("In-Reply-To", messages[0])
+
+    def test_note_to_self_sync_with_uuid_only_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+            self.addCleanup(history.close)
+            messages = []
+            daemon = SignalMessageFilterDaemon(
+                Settings(signal_number="+123"), history=history,
+                email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"].copy()),
+            )
+            first = sent(100)
+            first["envelope"]["syncMessage"]["sentMessage"].update({
+                "destinationNumber": None, "destinationUuid": "own-uuid",
+            })
+            daemon.handle_event(first)
+            reply = sent(200, {"id": 100, "authorUuid": "own-uuid"})
+            reply["envelope"]["syncMessage"]["sentMessage"].update({
+                "destinationNumber": None, "destinationUuid": "own-uuid",
+            })
+            daemon.handle_event(reply)
+            self.assertEqual(messages[1]["In-Reply-To"], messages[0]["Message-ID"])
+
+    def test_configured_headers_take_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+            self.addCleanup(history.close)
+            messages = []
+            settings = Settings(signal_number="+123")
+            daemon = SignalMessageFilterDaemon(
+                settings, history=history,
+                email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"].copy()),
+            )
+            daemon.handle_event(received(100))
+            daemon.settings = Settings(signal_number="+123", headers=(
+                ("message-id", "<configured@example.org>"),
+                ("in-reply-to", "<other@example.org>"),
+                ("references", "<custom@example.org>"),
+            ))
+            daemon.handle_event(sent(200, {"id": 100, "authorUuid": "alice-uuid"}))
+            self.assertEqual(messages[-1], {
+                "message-id": "<configured@example.org>",
+                "in-reply-to": "<other@example.org>",
+                "references": "<custom@example.org>",
+            })
+            daemon.settings = Settings(signal_number="+123", headers=(
+                ("in-reply-to", "<other@example.org>"),
+            ))
+            daemon.handle_event(sent(300, {"id": 100, "authorUuid": "alice-uuid"}))
+            self.assertNotIn("References", messages[-1])
+
+    def test_transcript_references_the_original_reply_chain_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "attachments").mkdir()
+            (path / "attachments" / "voice").write_bytes(b"audio")
+            history = MessageHistory(str(path / "history.sqlite3"))
+            self.addCleanup(history.close)
+            settings = Settings(
+                signal_number="+123", signal_data_path=directory, transcription_enabled=True,
+                state_file=str(path / "jobs.json"), spool_dir=str(path / "spool"),
+            )
+            messages = []
+            jobs = JobStore(settings.state_file)
+            daemon = SignalMessageFilterDaemon(
+                settings, jobs=jobs, history=history,
+                email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"].copy()),
+            )
+            daemon.handle_event(received(100))
+            root = messages[-1]["Message-ID"]
+            event = received(200, quote={"id": 100, "authorUuid": "alice-uuid"})
+            event["envelope"]["dataMessage"]["attachments"] = [{
+                "id": "voice", "contentType": "audio/ogg", "isVoiceNote": True,
+            }]
+            with patch.object(daemon, "_upload"):
+                daemon.handle_event(event)
+            original = messages[-1]["Message-ID"]
+            jobs = JobStore(settings.state_file)
+            daemon.jobs = jobs
+            daemon.signal_client = unittest.mock.Mock()
+            key, job = jobs.items()[0]
+            daemon._deliver_transcript(key, job, "Transcript")
+            self.assertEqual(messages[-1]["In-Reply-To"], original)
+            self.assertEqual(messages[-1]["References"], root + " " + original)
+
+    def test_retention_and_account_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            now = [1000000]
+            history = MessageHistory(
+                str(Path(directory) / "history.sqlite3"), retention_days=1,
+                clock=lambda: now[0],
+            )
+            self.addCleanup(history.close)
+            history.put("+123", 100, {"direct:b"}, {"a"}, "<a@example.org>", "")
+            self.assertIsNone(history.find("+999", 100, {"direct:b"}, {"a"}))
+            self.assertIsNotNone(history.find("+123", 100, {"direct:b"}, {"a"}))
+            now[0] += 86401
+            self.assertIsNone(history.find("+123", 100, {"direct:b"}, {"a"}))
+            self.assertEqual(history.connection.execute("SELECT COUNT(*) FROM identities").fetchone()[0], 0)
+
+    def test_retention_config_is_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.ini"
+            path.write_text(
+                "[SIGNAL]\nsignalnumber = +123\n[SWITCHES]\nsendmail = False\n"
+                "[STATE]\nhistoryretentiondays = -1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ConfigurationError, "historyretentiondays"):
+                load_settings(path)
+
+
+if __name__ == "__main__":
+    unittest.main()
