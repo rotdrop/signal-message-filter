@@ -1,5 +1,7 @@
 import tempfile
 import unittest
+from email import policy
+from email.parser import Parser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -236,6 +238,130 @@ class DaemonDeliveryTests(unittest.TestCase):
                 })
             restored = JobStore(settings.state_file)
             self.assertEqual(restored.jobs["1700000000000-voice"]["groupName"], "Friends")
+            self.assertIsNone(restored.jobs["1700000000000-voice"]["originalMessageId"])
+
+    def test_transcripts_reference_original_email_after_restart(self):
+        class FakeSMTP:
+            messages = []
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def starttls(self):
+                pass
+
+            def sendmail(self, sender, recipients, text):
+                self.messages.append(Parser(policy=policy.default).parsestr(text))
+
+            def quit(self):
+                pass
+
+        for configured_id in (None, "<configured-unique@example.com>"):
+            with self.subTest(configured_id=configured_id), tempfile.TemporaryDirectory() as directory:
+                FakeSMTP.messages = []
+                attachments = Path(directory) / "attachments"
+                attachments.mkdir()
+                for name in ("voice1", "voice2"):
+                    (attachments / name).write_bytes(b"audio")
+                settings = Settings(
+                    signal_number="+123", signal_data_path=directory,
+                    send_mail=True, transcription_enabled=True,
+                    mail_from="bot@example.com", recipients="user@example.com",
+                    smtp_server="smtp.example.com",
+                    headers=(("message-id", configured_id),) if configured_id else (),
+                    spool_dir=str(Path(directory) / "spool"),
+                    state_file=str(Path(directory) / "jobs.json"),
+                )
+                daemon = SignalMessageFilterDaemon(
+                    settings, jobs=JobStore(settings.state_file)
+                )
+                event = {
+                    "account": "+123",
+                    "envelope": {
+                        "sourceNumber": "+456", "sourceName": "Alice",
+                        "dataMessage": {
+                            "timestamp": 1700000000000,
+                            "attachments": [
+                                {"id": name, "contentType": "audio/ogg", "isVoiceNote": True}
+                                for name in ("voice1", "voice2")
+                            ],
+                        },
+                    },
+                }
+                with patch("signal_message_filter.email.smtplib.SMTP", FakeSMTP):
+                    with patch.object(daemon, "_upload"):
+                        daemon.handle_event(event)
+                    original = FakeSMTP.messages[0]
+                    original_id = str(original["Message-ID"])
+                    self.assertTrue(original_id.startswith("<"))
+                    self.assertTrue(original_id.endswith(">"))
+                    if configured_id:
+                        self.assertEqual(original_id, configured_id)
+                    self.assertEqual(len(original.get_all("Message-ID")), 1)
+
+                    jobs = JobStore(settings.state_file)
+                    daemon = SignalMessageFilterDaemon(settings, jobs=jobs)
+                    daemon.signal_client = FakeSignalClient()
+                    transcript_ids = set()
+                    for key, job in jobs.items():
+                        self.assertEqual(job["originalMessageId"], original_id)
+                        self.assertTrue(job["originalEmailSent"])
+                        transcript_ids.add(job["transcriptMessageId"])
+                        daemon._deliver_transcript(key, job, "Hallo")
+
+                self.assertEqual(len(transcript_ids), 2)
+                self.assertNotIn(original_id, transcript_ids)
+                self.assertEqual(len(FakeSMTP.messages), 3)
+                for message in FakeSMTP.messages[1:]:
+                    self.assertEqual(str(message["In-Reply-To"]), original_id)
+                    self.assertEqual(str(message["References"]), original_id)
+                    self.assertIn(str(message["Message-ID"]), transcript_ids)
+
+    def test_older_transcription_jobs_do_not_invent_parent(self):
+        email = FakeEmail()
+        daemon = SignalMessageFilterDaemon(Settings(signal_number="+123"), email_sender=email)
+        daemon.signal_client = FakeSignalClient()
+        job = {
+            "target": {"recipient": "+456"}, "conversation": "+456",
+            "sender": "+456", "senderName": "Alice",
+            "timestamp": 1700000000000, "timestampText": "2023-11-14",
+            "quoteTimestamp": 1700000000000, "quoteAuthor": "+456",
+            "index": 1, "count": 1, "signalSent": False, "emailSent": False,
+        }
+        daemon._deliver_transcript("job", job, "Hallo")
+        self.assertNotIn("In-Reply-To", email.calls[0][1]["headers"])
+        self.assertNotIn("References", email.calls[0][1]["headers"])
+
+    def test_transcript_retry_preserves_thread_and_message_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "jobs.json")
+            jobs = JobStore(path)
+            job = {
+                "target": {"recipient": "+456"}, "conversation": "+456",
+                "sender": "+456", "senderName": "Alice",
+                "timestamp": 1700000000000, "timestampText": "2023-11-14",
+                "quoteTimestamp": 1700000000000, "quoteAuthor": "+456",
+                "index": 1, "count": 1, "signalSent": True, "emailSent": False,
+                "originalMessageId": "<original@example.com>",
+                "transcriptMessageId": "<transcript@example.com>",
+            }
+            jobs.put("job", job)
+            email = FakeEmail()
+            daemon = SignalMessageFilterDaemon(
+                Settings(signal_number="+123"), jobs=jobs, email_sender=email
+            )
+            with patch.object(daemon, "email_sender", side_effect=OSError("SMTP failed")):
+                daemon._deliver_transcript("job", job, "Hallo")
+
+            restored = JobStore(path)
+            self.assertFalse(restored.jobs["job"]["emailSent"])
+            daemon.jobs = restored
+            daemon._deliver_transcript("job", restored.jobs["job"], "Hallo")
+            self.assertEqual(email.calls[0][1]["headers"], {
+                "Message-ID": "<transcript@example.com>",
+                "In-Reply-To": "<original@example.com>",
+                "References": "<original@example.com>",
+            })
 
 if __name__ == "__main__":
     unittest.main()

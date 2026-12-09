@@ -43,6 +43,15 @@ empty to omit it. Jobs queued by an older version have no stored group name.
 `{part}`, `{index}`, `{count}`, literal UTF-8, `\n`, `\uXXXX` and `\UXXXXXXXX`
 escapes. Use `\\` for a literal backslash.
 
+When email and transcription are enabled, the original email receives a
+`Message-ID` and transcript emails reference it in `In-Reply-To` and
+`References`. Multiple transcripts reference the same original. If
+`[HEADERS]` supplies a `Message-ID`, that value is used instead; it must
+be unique for each original message. Existing queued jobs without an
+original email ID cannot be threaded this way. Thread display depends on
+the mail client. If the original SMTP submission fails, the transcript may
+reference an email that was not delivered.
+
 ## Features
 
 - Forwards text and attachments to SMTP immediately.

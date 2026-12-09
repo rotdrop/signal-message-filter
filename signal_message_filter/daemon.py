@@ -7,6 +7,7 @@ import shutil
 import time
 import uuid
 from dataclasses import replace
+from email.utils import make_msgid
 
 from .email import send_email
 from .jsonrpc_client import SignalRpcClient, SignalRpcError, SignalRpcResponseError
@@ -229,8 +230,23 @@ class SignalMessageFilterDaemon:
         text, replacements, headers = self._render_original(
             event, data, author, group_id, timestamp
         )
+        audio = (
+            [item for item in attachments if self._is_audio(item)]
+            if self.settings.transcription_enabled else []
+        )
+        original_message_id = None
+        original_email_sent = False
         if self.settings.send_mail:
             try:
+                if audio:
+                    original_message_id = next(
+                        (value for name, value in headers.items()
+                         if name.lower() == "message-id"),
+                        None,
+                    )
+                    if not original_message_id:
+                        original_message_id = make_msgid()
+                        headers["Message-ID"] = original_message_id
                 subject = self.settings.mail_subject
                 if self.settings.mail_subject_voice and any(
                     _is_voice_note(item) for item in data.get("attachments") or []
@@ -248,6 +264,7 @@ class SignalMessageFilterDaemon:
                 self.email_sender(
                     mail_settings, text, attachments, headers=headers
                 )
+                original_email_sent = True
             except Exception as error:
                 log.error("Cannot forward original message: %s", error)
 
@@ -266,7 +283,6 @@ class SignalMessageFilterDaemon:
             self._delete_originals(attachments)
             return
 
-        audio = [item for item in attachments if self._is_audio(item)]
         count = len(audio)
         for index, attachment in enumerate(audio, start=1):
             identifier = os.path.basename(attachment["file"])
@@ -303,12 +319,12 @@ class SignalMessageFilterDaemon:
                 "timestampText": replacements["{timestamp}"],
                 "index": index,
                 "count": count,
-                "originalEmailSent": True if not self.settings.send_mail else None,
+                "originalEmailSent": original_email_sent,
+                "originalMessageId": original_message_id,
+                "transcriptMessageId": make_msgid(),
                 "signalSent": False,
                 "emailSent": False,
             }
-            if self.settings.send_mail:
-                job["originalEmailSent"] = True
             if self.jobs is not None:
                 self.jobs.put(key, job)
             self._upload(key, job)
@@ -410,12 +426,19 @@ class SignalMessageFilterDaemon:
         if not job.get("emailSent") and self.settings.send_mail:
             try:
                 replacements = self._transcript_replacements(job)
+                headers = {}
+                if job.get("transcriptMessageId"):
+                    headers["Message-ID"] = job["transcriptMessageId"]
+                if job.get("originalMessageId"):
+                    headers["In-Reply-To"] = job["originalMessageId"]
+                    headers["References"] = job["originalMessageId"]
                 self.email_sender(
                     replace(self.settings, mail_from=replace_placeholders(
                         self.settings.mail_from, replacements
                     )),
                     self._render_transcript_email(job, transcript, replacements),
                     [],
+                    headers=headers,
                     subject=replace_placeholders(
                         self.settings.transcript_email_subject, replacements
                     ),
