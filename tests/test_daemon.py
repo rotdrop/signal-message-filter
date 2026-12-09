@@ -30,6 +30,41 @@ class FakeEmail:
 
 
 class DaemonDeliveryTests(unittest.TestCase):
+    def test_original_multiline_quote_keeps_transcript_separate_from_reply(self):
+        cases = [
+            ("Transcript from Alice:\nHello world.",
+             "> Transcript from Alice:\n> Hello world."),
+            ("Transcript from Alice:\n\nHello world.\n> Earlier quote",
+             "> Transcript from Alice:\n> \n> Hello world.\n> > Earlier quote"),
+            ("Transcript from Alice:\r\nHello world.\r\n",
+             "> Transcript from Alice:\n> Hello world."),
+        ]
+        for quoted_text, expected in cases:
+            with self.subTest(quoted_text=quoted_text):
+                email = FakeEmail()
+                daemon = SignalMessageFilterDaemon(
+                    Settings(signal_number="+123", quote_heading="Gateway wrote:"),
+                    email_sender=email,
+                )
+                daemon.handle_event({
+                    "envelope": {
+                        "sourceNumber": "+456",
+                        "dataMessage": {
+                            "timestamp": 1700000000000,
+                            "message": "A reply",
+                            "quote": {
+                                "authorNumber": "+123",
+                                "id": 1699999999000,
+                                "text": quoted_text,
+                            },
+                        },
+                    },
+                })
+                self.assertIn(
+                    "Gateway wrote:\n" + expected + "\n\nA reply",
+                    email.calls[0][0][1],
+                )
+
     def test_original_quote_resolves_author_without_misattributing_other_senders(self):
         cases = [
             ("sender number", {"authorNumber": "+456"}, (), "Alice (+456)"),
