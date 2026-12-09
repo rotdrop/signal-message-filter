@@ -17,6 +17,9 @@ class FakeSignalClient:
     def send_message(self, **kwargs):
         self.sent.append(kwargs)
 
+    def list_contacts(self):
+        return []
+
 
 class FakeEmail:
     def __init__(self):
@@ -27,6 +30,47 @@ class FakeEmail:
 
 
 class DaemonDeliveryTests(unittest.TestCase):
+    def test_original_quote_resolves_author_without_misattributing_other_senders(self):
+        cases = [
+            ("sender number", {"authorNumber": "+456"}, (), "Alice (+456)"),
+            ("sender UUID", {"authorUuid": "alice-uuid"}, (), "Alice (alice-uuid)"),
+            ("legacy author", {"author": "+456"}, (), "Alice (+456)"),
+            ("sender contact", {"authorUuid": "alice-uuid"},
+             (("+456", "Configured Alice"),), "Configured Alice (alice-uuid)"),
+            ("other contact", {"authorNumber": "+789", "authorUuid": "bob-uuid"},
+             (("+789", "Bob"),), "Bob (+789)"),
+            ("UUID contact", {"authorNumber": "+789", "authorUuid": "bob-uuid"},
+             (("bob-uuid", "Bob"),), "Bob (+789)"),
+            ("other author", {"authorNumber": "+789"}, (), "unknown (+789)"),
+            ("missing author", {}, (), "unknown ()"),
+        ]
+        for label, quote_author, contacts, expected in cases:
+            with self.subTest(label=label):
+                email = FakeEmail()
+                daemon = SignalMessageFilterDaemon(
+                    Settings(
+                        signal_number="+123", contacts=contacts,
+                        quote_heading="{quotedAuthorName} ({quotedAuthorId}) wrote:",
+                    ),
+                    email_sender=email,
+                )
+                daemon.handle_event({
+                    "envelope": {
+                        "sourceNumber": "+456",
+                        "sourceUuid": "alice-uuid",
+                        "sourceName": "Alice",
+                        "dataMessage": {
+                            "timestamp": 1700000000000,
+                            "message": "A reply",
+                            "quote": dict(quote_author, id=1699999999000, text="Original"),
+                        },
+                    },
+                })
+                self.assertIn(
+                    expected + " wrote:\n> Original\n\nA reply",
+                    email.calls[0][0][1],
+                )
+
     def test_voice_subject_selection_and_fallback(self):
         cases = [
             ("voice flag", [{"id": "a", "size": 1, "contentType": "audio/ogg",

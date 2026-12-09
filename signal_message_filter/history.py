@@ -28,6 +28,7 @@ class MessageHistory:
                         timestamp INTEGER NOT NULL,
                         message_id TEXT NOT NULL,
                         references_header TEXT NOT NULL,
+                        sender_name TEXT NOT NULL DEFAULT '',
                         created REAL NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS messages_lookup
@@ -40,6 +41,13 @@ class MessageHistory:
                         PRIMARY KEY (message, kind, value)
                     );
                 """)
+                columns = {
+                    row[1] for row in self.connection.execute("PRAGMA table_info(messages)")
+                }
+                if "sender_name" not in columns:
+                    self.connection.execute(
+                        "ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''"
+                    )
             self.connection.execute("PRAGMA foreign_keys = ON")
             self._cleanup()
         except BaseException:
@@ -66,7 +74,7 @@ class MessageHistory:
         conversation_params = ",".join("?" for _ in conversations)
         author_params = ",".join("?" for _ in authors)
         rows = self.connection.execute(
-            """SELECT message_id, references_header FROM messages m
+            """SELECT message_id, references_header, sender_name FROM messages m
                WHERE account = ? AND timestamp = ?
                AND EXISTS (SELECT 1 FROM identities i WHERE i.message = m.id
                    AND i.kind = 'conversation' AND i.value IN ({}))
@@ -80,16 +88,17 @@ class MessageHistory:
         ).fetchall()
         return rows[0] if len(rows) == 1 else None
 
-    def put(self, account, timestamp, conversations, authors, message_id, references):
+    def put(self, account, timestamp, conversations, authors, message_id, references,
+            sender_name=""):
         if not conversations or not authors:
             return
         self._cleanup()
         with self.connection:
             cursor = self.connection.execute(
                 """INSERT INTO messages
-                   (account, timestamp, message_id, references_header, created)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (account, timestamp, message_id, references, self.clock()),
+                   (account, timestamp, message_id, references_header, sender_name, created)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (account, timestamp, message_id, references, sender_name, self.clock()),
             )
             self.connection.executemany(
                 "INSERT INTO identities (message, kind, value) VALUES (?, ?, ?)",

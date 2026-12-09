@@ -11,6 +11,7 @@ from signal_message_filter.config import ConfigurationError, Settings, load_sett
 from signal_message_filter.daemon import SignalMessageFilterDaemon
 from signal_message_filter.history import MessageHistory
 from signal_message_filter.jobs import JobStore
+from signal_message_filter.jsonrpc_client import SignalRpcError
 
 
 def received(timestamp, number="+456", uuid="alice-uuid", quote=None, group=None):
@@ -44,6 +45,145 @@ def sent(timestamp, quote=None, group=None):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_quote_name_precedence_and_persistence_after_restart(self):
+        cases = [
+            ((("+456", "Override"),), [{"uuid": "alice-uuid", "name": "RPC"}],
+             "Current", "Override"),
+            ((), [{"uuid": "alice-uuid", "name": "RPC",
+                   "profile": {"givenName": "Profile"}}], "Current", "RPC"),
+            ((), [{"uuid": "alice-uuid", "profile": {
+                "givenName": "Profile", "familyName": "Name",
+            }}], "Current", "Profile Name"),
+            ((), [], "Current", "Current"),
+            ((), [], "", "Stored"),
+        ]
+        for contacts, rpc_names, current_name, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                path = str(Path(directory) / "history.sqlite3")
+                history = MessageHistory(path)
+                daemon = SignalMessageFilterDaemon(
+                    Settings(signal_number="+123"), history=history,
+                    email_sender=lambda *args, **kwargs: None,
+                )
+                original = received(100)
+                original["envelope"]["sourceName"] = "Stored"
+                daemon.handle_event(original)
+                history.close()
+
+                history = MessageHistory(path)
+                self.addCleanup(history.close)
+                messages = []
+                daemon = SignalMessageFilterDaemon(
+                    Settings(signal_number="+123", contacts=contacts,
+                             quote_heading="{quotedAuthorName} wrote:"),
+                    history=history,
+                    email_sender=lambda settings, text, *args, **kwargs: messages.append(text),
+                )
+                daemon.signal_client = unittest.mock.Mock()
+                daemon.signal_client.list_contacts.return_value = rpc_names
+                reply = received(200, quote={
+                    "id": 100, "authorUuid": "alice-uuid", "text": "Original",
+                })
+                reply["envelope"]["sourceName"] = current_name
+                daemon.handle_event(reply)
+                self.assertIn(expected + " wrote:\n> Original", messages[-1])
+
+    def test_contact_cache_refresh_and_failure_preserve_forwarding(self):
+        now = [1000]
+        messages = []
+        daemon = SignalMessageFilterDaemon(
+            Settings(signal_number="+123", quote_heading="{quotedAuthorName} wrote:"),
+            clock=lambda: now[0],
+            email_sender=lambda settings, text, *args, **kwargs: messages.append(text),
+        )
+        daemon.signal_client = unittest.mock.Mock()
+        daemon.signal_client.list_contacts.side_effect = [
+            [{"uuid": "bob-uuid", "name": "Bob"}], SignalRpcError("unavailable"),
+            [{"uuid": "bob-uuid", "name": "Robert"}],
+        ]
+        event = received(200, quote={"id": 100, "authorUuid": "bob-uuid", "text": "Original"})
+        daemon.handle_event(event)
+        daemon.handle_event(event)
+        self.assertEqual(daemon.signal_client.list_contacts.call_count, 1)
+        self.assertIn("Bob wrote:", messages[-1])
+        now[0] += 300
+        with self.assertLogs("signal_message_filter.daemon", level="WARNING"):
+            daemon.handle_event(event)
+        self.assertIn("Bob wrote:", messages[-1])
+        now[0] += 300
+        daemon.handle_event(event)
+        self.assertIn("Robert wrote:", messages[-1])
+
+    def test_stored_quote_names_are_scoped_and_contact_overrides_follow_rpc_aliases(self):
+        cases = [
+            ("stored group author", "group-a", "bob-uuid", 100, (), 1, "+123", "Stored Bob"),
+            ("contact alias override", "group-a", "bob-uuid", 100,
+             (("+789", "Override Bob"),), 1, "+123", "Override Bob"),
+            ("other conversation", "group-b", "bob-uuid", 100, (), 1, "+123", "unknown"),
+            ("other UUID", "group-a", "other-uuid", 100, (), 1, "+123", "unknown"),
+            ("missing message", "group-a", "bob-uuid", 999, (), 1, "+123", "unknown"),
+            ("ambiguous", "group-a", "bob-uuid", 100, (), 2, "+123", "unknown"),
+            ("other account", "group-a", "bob-uuid", 100, (), 1, "+999", "unknown"),
+        ]
+        for label, group, uuid, timestamp, contacts, copies, account, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+                self.addCleanup(history.close)
+                for _ in range(copies):
+                    history.put(account, 100, {"group:group-a"}, {"+789", "bob-uuid"},
+                                "<bob@example.org>", "", "Stored Bob")
+                messages = []
+                daemon = SignalMessageFilterDaemon(
+                    Settings(signal_number="+123", contacts=contacts,
+                             quote_heading="{quotedAuthorName} wrote:"),
+                    history=history,
+                    email_sender=lambda settings, text, *args, **kwargs: messages.append(text),
+                )
+                daemon.signal_client = unittest.mock.Mock()
+                daemon.signal_client.list_contacts.return_value = (
+                    [{"number": "+789", "uuid": "bob-uuid", "name": "RPC Bob"}]
+                    if contacts else []
+                )
+                event = received(200, group=group, quote={
+                    "id": timestamp, "authorUuid": uuid, "authorNumber": "+789",
+                    "text": "Original",
+                })
+                event["envelope"]["sourceName"] = "Alice"
+                daemon.handle_event(event)
+                self.assertIn(expected + " wrote:\n> Original", messages[-1])
+
+    def test_legacy_database_migration_preserves_threading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "history.sqlite3")
+            with sqlite3.connect(path) as connection:
+                connection.executescript("""
+                    CREATE TABLE messages (
+                        id INTEGER PRIMARY KEY, account TEXT NOT NULL,
+                        timestamp INTEGER NOT NULL, message_id TEXT NOT NULL,
+                        references_header TEXT NOT NULL, created REAL NOT NULL
+                    );
+                    CREATE TABLE identities (
+                        message INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                        kind TEXT NOT NULL, value TEXT NOT NULL,
+                        PRIMARY KEY (message, kind, value)
+                    );
+                    INSERT INTO messages VALUES (1, '+123', 100, '<old@example.org>', '', 1);
+                    INSERT INTO identities VALUES (1, 'conversation', 'direct:alice-uuid');
+                    INSERT INTO identities VALUES (1, 'author', 'alice-uuid');
+                """)
+            history = MessageHistory(path)
+            self.addCleanup(history.close)
+            self.assertEqual(
+                history.find("+123", 100, {"direct:alice-uuid"}, {"alice-uuid"}),
+                ("<old@example.org>", "", ""),
+            )
+            history.put("+123", 200, {"direct:alice-uuid"}, {"alice-uuid"},
+                        "<new@example.org>", "", "Alice")
+            self.assertEqual(
+                history.find("+123", 200, {"direct:alice-uuid"}, {"alice-uuid"})[2],
+                "Alice",
+            )
+
     def test_smtp_receives_thread_headers_for_plain_messages(self):
         messages = []
 
