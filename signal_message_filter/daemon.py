@@ -101,6 +101,8 @@ class SignalMessageFilterDaemon:
         self.signal_client = None
         self.warned_accounts = set()
         self.folders_ready = False
+        self.contact_names = {}
+        self.contacts_refresh_at = 0
 
     def run(self):
         self.signal_client = self.client_factory(self.settings)
@@ -184,14 +186,60 @@ class SignalMessageFilterDaemon:
             attachment["isVoiceNote"] = raw["isVoiceNote"]
         return attachment
 
-    def _render_original(self, event, data, author, group_id, timestamp):
-        sender_name = next(
-            (name for number, name in self.settings.contacts if number == author and name),
-            (event.get("envelope") or {}).get("sourceName") or "unknown",
+    def _resolve_name(self, identifiers, matching_sender=None, stored_name=None):
+        configured = next(
+            (name for identifier, name in self.settings.contacts
+             if identifier in identifiers and name), None,
         )
+        if configured:
+            return configured
+        if identifiers and self.signal_client is not None:
+            now = self.clock()
+            if now >= self.contacts_refresh_at:
+                self.contacts_refresh_at = now + 300
+                try:
+                    contacts = self.signal_client.list_contacts()
+                except (SignalRpcError, OSError) as error:
+                    log.warning("Cannot load signal-cli contacts: %s", error)
+                else:
+                    names = {}
+                    for contact in contacts:
+                        contact_ids = {contact.get("number"), contact.get("uuid")} - {None, ""}
+                        profile = contact.get("profile") or {}
+                        name = next(
+                            (name for identifier, name in self.settings.contacts
+                             if identifier in contact_ids and name), None,
+                        ) or contact.get("name") or " ".join(
+                            profile[key] for key in ("givenName", "familyName") if profile.get(key)
+                        )
+                        if name:
+                            names.update((identifier, name) for identifier in contact_ids)
+                    self.contact_names = names
+            for identifier in identifiers:
+                if identifier in self.contact_names:
+                    return self.contact_names[identifier]
+        return matching_sender or stored_name or "unknown"
+
+    def _render_original(self, event, data, author, group_id, timestamp, parent=None):
+        envelope = event.get("envelope") or {}
+        sender_ids = {
+            envelope[key] for key in ("sourceNumber", "sourceUuid", "source")
+            if envelope.get(key)
+        }
+        sender_ids.add(author)
+        sender_ids.discard(None)
+        sender_name = self._resolve_name(sender_ids, envelope.get("sourceName"))
         message = data.get("message") or ""
         sections = [message] if message else []
         quote = data.get("quote") or {}
+        quote_authors = {
+            quote[key] for key in ("authorNumber", "authorUuid", "author") if quote.get(key)
+        }
+        quoted_author_name = self._resolve_name(
+            quote_authors | sender_ids if quote_authors & sender_ids else quote_authors,
+            sender_name if quote_authors & sender_ids and sender_name != "unknown" else None,
+            parent[2] if parent else None,
+        )
         replacements = {
             "{senderId}": author or "",
             "{senderName}": sender_name,
@@ -201,8 +249,9 @@ class SignalMessageFilterDaemon:
                 timestamp / 1000, local_timezone()
             ).strftime(self.settings.time_format),
             "{timestampRaw}": str(timestamp),
-            "{quotedAuthorId}": quote.get("authorNumber") or quote.get("authorUuid") or "",
-            "{quotedAuthorName}": "unknown",
+            "{quotedAuthorId}": (quote.get("authorNumber") or quote.get("authorUuid")
+                                 or quote.get("author") or ""),
+            "{quotedAuthorName}": quoted_author_name,
             "{quotedMessageId}": str(quote.get("id") or ""),
         }
         rendered_quote = ""
@@ -266,8 +315,31 @@ class SignalMessageFilterDaemon:
             except (SignalRpcError, OSError) as error:
                 log.warning("Cannot stage attachment: %s", error)
 
+        conversations, authors = _identities(
+            event, data, target, source, self.settings.signal_number
+        )
+        quote = data.get("quote") or {}
+        quote_authors = ({quote["authorUuid"]} if quote.get("authorUuid") else {
+            quote.get(key) for key in ("authorNumber", "author") if quote.get(key)
+        })
+        quote_group = quote.get("groupId")
+        parent = None
+        if (self.settings.send_mail and self.history is not None and quote.get("id")
+                and quote_authors and (not quote_group or quote_group == group_id)):
+            peer_uuid = ((event.get("envelope") or {}).get("sourceUuid")
+                         if source == "receive" else data.get("destinationUuid"))
+            lookup_conversations = (
+                {"direct:" + peer_uuid}
+                if target.get("recipient") and peer_uuid else conversations
+            )
+            try:
+                parent = self.history.find(
+                    self.settings.signal_number, quote["id"], lookup_conversations, quote_authors
+                )
+            except sqlite3.Error as error:
+                log.error("Cannot look up email threading history: %s", error)
         text, replacements, headers = self._render_original(
-            event, data, author, group_id, timestamp
+            event, data, author, group_id, timestamp, parent
         )
         audio = (
             [item for item in attachments if self._is_audio(item)]
@@ -283,37 +355,14 @@ class SignalMessageFilterDaemon:
                 headers = {name: value for name, value in headers.items()
                            if name.lower() != "message-id"}
                 headers["Message-ID"] = original_message_id
-            conversations, authors = _identities(
-                event, data, target, source, self.settings.signal_number
-            )
-            quote = data.get("quote") or {}
-            quote_authors = ({quote["authorUuid"]} if quote.get("authorUuid") else {
-                quote.get(key) for key in ("authorNumber", "author") if quote.get(key)
-            })
-            quote_group = quote.get("groupId")
-            if (self.history is not None and quote.get("id") and quote_authors
-                    and (not quote_group or quote_group == group_id)):
-                peer_uuid = ((event.get("envelope") or {}).get("sourceUuid")
-                             if source == "receive" else data.get("destinationUuid"))
-                lookup_conversations = (
-                    {"direct:" + peer_uuid}
-                    if target.get("recipient") and peer_uuid else conversations
-                )
-                try:
-                    parent = self.history.find(
-                        self.settings.signal_number, quote["id"], lookup_conversations, quote_authors
-                    )
-                except sqlite3.Error as error:
-                    log.error("Cannot look up email threading history: %s", error)
-                    parent = None
-                if parent:
-                    parent_id, parent_references = parent
-                    configured_reply = _header(headers, "In-Reply-To")
-                    if configured_reply is None:
-                        headers["In-Reply-To"] = parent_id
-                    if (_header(headers, "References") is None
-                            and (configured_reply is None or configured_reply == parent_id)):
-                        headers["References"] = _references(parent_references, parent_id)
+            if parent:
+                parent_id, parent_references, _ = parent
+                configured_reply = _header(headers, "In-Reply-To")
+                if configured_reply is None:
+                    headers["In-Reply-To"] = parent_id
+                if (_header(headers, "References") is None
+                        and (configured_reply is None or configured_reply == parent_id)):
+                    headers["References"] = _references(parent_references, parent_id)
             original_references = _header(headers, "References") or ""
             try:
                 subject = self.settings.mail_subject
@@ -341,6 +390,7 @@ class SignalMessageFilterDaemon:
                     self.history.put(
                         self.settings.signal_number, timestamp, conversations, authors,
                         original_message_id, original_references,
+                        replacements["{senderName}"] if replacements["{senderName}"] != "unknown" else "",
                     )
                 except sqlite3.Error as error:
                     log.error("Cannot save email threading history: %s", error)

@@ -98,6 +98,22 @@ class SignalRpcClient:
         params = message.get("params") or {}
         return params.get("result", params)
 
+    def list_contacts(self):
+        contacts = self.request("listContacts", {"allRecipients": True})
+        if not isinstance(contacts, list):
+            raise SignalRpcError("listContacts: expected a list of contacts")
+        for contact in contacts:
+            if not isinstance(contact, dict):
+                raise SignalRpcError("listContacts: invalid contact")
+            profile = contact.get("profile") or {}
+            if not isinstance(profile, dict):
+                raise SignalRpcError("listContacts: invalid profile")
+            values = [contact.get(key) for key in ("number", "uuid", "name")]
+            values.extend(profile.get(key) for key in ("givenName", "familyName"))
+            if any(value is not None and not isinstance(value, str) for value in values):
+                raise SignalRpcError("listContacts: invalid contact name or identifier")
+        return contacts
+
     def send_message(self, recipient=None, group_id=None, note_to_self=False,
                      message="", attachment=None, quote_timestamp=None, quote_author=None):
         params = {"message": message}

@@ -49,7 +49,9 @@ voice-message author). It also accepts literal UTF-8, `\n`, `\uXXXX` and
 Forwarded messages receive a `Message-ID`. Signal replies are threaded using
 `In-Reply-To` and `References` when the quoted message was previously forwarded
 and its identity can be matched. The SQLite database at `[STATE] historyfile`
-stores message identifiers and reference chains, not message content.
+stores message identifiers, reference chains and resolved sender names, not
+message content. Existing databases are upgraded automatically; older entries
+have no stored sender name.
 `historyretentiondays` defaults to 0 (keep indefinitely); a positive value
 removes entries that many days after forwarding. Replies to expired, missed,
 excluded or unidentifiable messages are sent without inferred thread headers.
@@ -59,6 +61,17 @@ messages' reference chains. Chains are limited to the root and 19 recent IDs.
 The history cannot reconstruct emails forwarded before this feature was enabled.
 When Signal provides UUIDs, matching prefers them over phone numbers; if the
 necessary identifier was not recorded, threading may not be possible.
+
+For forwarded-message quote headings, `{quotedAuthorName}` uses, in order:
+a matching `[CONTACTS]` override (phone number or UUID), a signal-cli contact
+name or profile name, the current sender's resolved name when the quote
+identifies that same sender, the quoted message's stored sender name, or
+`unknown`. Stored names use the same account, conversation, author and
+timestamp checks as email threading, including retention and ambiguity checks.
+Sender names also use `[CONTACTS]` overrides and signal-cli names before the
+incoming message's sender name. signal-cli names are cached for five minutes.
+Lookup failures are logged and forwarding continues using cached names and
+the remaining fallbacks.
 
 Transcript emails also reference their original email, including its reference
 chain. Multiple transcripts reference the same original. Explicit `[HEADERS]`

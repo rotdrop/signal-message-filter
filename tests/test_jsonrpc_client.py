@@ -4,6 +4,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from signal_message_filter.jsonrpc_client import SignalRpcClient, SignalRpcError
 
@@ -76,3 +77,21 @@ class SignalRpcTests(unittest.TestCase):
         self.peer.close()
         with self.assertRaisesRegex(SignalRpcError, "connection"):
             self.client.next_event(0.1)
+
+    def test_list_contacts_includes_known_recipients(self):
+        with patch.object(self.client, "request", return_value=[
+            {"number": "+456", "uuid": "alice-uuid", "name": "Contact Alice",
+             "profile": {"givenName": "Profile", "familyName": "Alice"}},
+            {"number": None, "uuid": "bob-uuid", "name": "",
+             "profile": {"givenName": "Bob", "familyName": "Example"}},
+            {"number": "+789", "uuid": "unnamed-uuid", "profile": None},
+        ]) as request:
+            self.assertEqual(self.client.list_contacts(), request.return_value)
+        request.assert_called_once_with("listContacts", {"allRecipients": True})
+
+    def test_invalid_contact_responses_are_explicit(self):
+        for result in ({}, [None], [{"profile": "invalid"}], [{"name": 42}]):
+            with self.subTest(result=result):
+                with patch.object(self.client, "request", return_value=result):
+                    with self.assertRaises(SignalRpcError):
+                        self.client.list_contacts()
