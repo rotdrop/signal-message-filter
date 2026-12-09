@@ -2,6 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from email import policy
 from email.parser import Parser
 from pathlib import Path
@@ -45,6 +46,121 @@ def sent(timestamp, quote=None, group=None):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_replies_to_sent_transcripts_thread_after_restart(self):
+        for conversation in ("direct", "group", "note-to-self"):
+            with self.subTest(conversation=conversation), tempfile.TemporaryDirectory() as directory:
+                attachments = Path(directory) / "attachments"
+                attachments.mkdir()
+                (attachments / "voice").write_bytes(b"audio")
+                settings = Settings(
+                    signal_number="+123", signal_data_path=directory,
+                    transcription_enabled=True, include_own=False,
+                    spool_dir=str(Path(directory) / "spool"),
+                    state_file=str(Path(directory) / "jobs.json"),
+                )
+                original = received(100, group="group-a" if conversation == "group" else None)
+                if conversation == "note-to-self":
+                    settings = replace(settings, include_own=True)
+                    original = sent(100)
+                    original["envelope"]["syncMessage"]["sentMessage"].update({
+                        "destinationNumber": "+123", "destinationUuid": "own-uuid",
+                    })
+                data = original["envelope"].get("dataMessage") or \
+                    original["envelope"]["syncMessage"]["sentMessage"]
+                data["attachments"] = [
+                    {"id": "voice", "contentType": "audio/ogg", "isVoiceNote": True},
+                ]
+                messages = []
+                history_path = str(Path(directory) / "history.sqlite3")
+                history = MessageHistory(history_path)
+                daemon = SignalMessageFilterDaemon(
+                    settings, history=history, jobs=JobStore(settings.state_file),
+                    email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"]),
+                )
+                with patch.object(daemon, "_upload"):
+                    daemon.handle_event(original)
+                original_id = messages[-1]["Message-ID"]
+                daemon.signal_client = unittest.mock.Mock()
+                daemon.signal_client.list_contacts.return_value = []
+                daemon.signal_client.send_message.return_value = 200
+                daemon.signal_client.account_identifiers.return_value = {"+123", "own-uuid"}
+                job = daemon.jobs.jobs["100-voice"]
+                daemon._deliver_transcript("100-voice", job, "Hello world")
+                transcript_id = messages[-1]["Message-ID"]
+                self.assertEqual(messages[-1]["In-Reply-To"], original_id)
+                self.assertNotEqual(transcript_id, original_id)
+                # Retrying delivery must not create ambiguous duplicate history entries.
+                daemon._deliver_transcript("100-voice", job, "Hello world")
+                daemon.signal_client.send_message.assert_called_once()
+                history.close()
+
+                history = MessageHistory(history_path)
+                self.addCleanup(history.close)
+                daemon = SignalMessageFilterDaemon(
+                    settings, history=history,
+                    email_sender=lambda *args, **kwargs: messages.append(kwargs["headers"]),
+                )
+                reply = received(
+                    300, quote={"id": 200, "authorUuid": "own-uuid", "text": "Hello world"},
+                    group="group-a" if conversation == "group" else None,
+                )
+                if conversation == "note-to-self":
+                    reply = sent(300, quote={
+                        "id": 200, "authorUuid": "own-uuid", "text": "Hello world",
+                    })
+                    reply["envelope"]["syncMessage"]["sentMessage"].update({
+                        "destinationNumber": "+123", "destinationUuid": "own-uuid",
+                    })
+                daemon.handle_event(reply)
+                self.assertEqual(messages[-1]["In-Reply-To"], transcript_id)
+                self.assertEqual(messages[-1]["References"], original_id + " " + transcript_id)
+
+                data = reply["envelope"].get("dataMessage") or \
+                    reply["envelope"]["syncMessage"]["sentMessage"]
+                data["timestamp"] = 400
+                data["quote"]["authorUuid"] = "unrelated-uuid"
+                data["quote"]["authorNumber"] = "+123"
+                daemon.handle_event(reply)
+                self.assertNotIn("In-Reply-To", messages[-1])
+
+    def test_transcript_history_retry_does_not_resend_delivered_messages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(signal_number="+123")
+            jobs_path = str(Path(directory) / "jobs.json")
+            history = MessageHistory(str(Path(directory) / "history.sqlite3"))
+            self.addCleanup(history.close)
+            job = {
+                "target": {"recipient": "+456"}, "conversation": "+456",
+                "conversations": ["direct:+456", "direct:alice-uuid"],
+                "sender": "+456", "senderName": "Alice",
+                "timestamp": 100, "timestampText": "original time",
+                "quoteTimestamp": 100, "quoteAuthor": "+456",
+                "index": 1, "count": 1,
+                "transcriptMessageId": "<transcript@example.org>",
+            }
+            daemon = SignalMessageFilterDaemon(
+                settings, history=history, jobs=JobStore(jobs_path),
+                email_sender=unittest.mock.Mock(),
+            )
+            daemon.signal_client = unittest.mock.Mock()
+            daemon.signal_client.send_message.return_value = 200
+            daemon.signal_client.account_identifiers.side_effect = SignalRpcError("unavailable")
+            daemon.jobs.put("job", job)
+            with self.assertLogs("signal_message_filter.daemon", level="ERROR"):
+                daemon._deliver_transcript("job", job, "Hello world")
+            self.assertNotIn("completed", job)
+            daemon.jobs = JobStore(jobs_path)
+            daemon.signal_client.account_identifiers.side_effect = None
+            daemon.signal_client.account_identifiers.return_value = {"+123", "own-uuid"}
+            daemon._deliver_transcript("job", daemon.jobs.jobs["job"], "Hello world")
+            daemon.signal_client.send_message.assert_called_once()
+            daemon.email_sender.assert_called_once()
+            self.assertEqual(
+                history.find("+123", 200, {"direct:alice-uuid"}, {"own-uuid"})[:2],
+                ("<transcript@example.org>", ""),
+            )
+            self.assertTrue(daemon.jobs.jobs["job"]["completed"])
+
     def test_quote_name_precedence_and_persistence_after_restart(self):
         cases = [
             ((("+456", "Override"),), [{"uuid": "alice-uuid", "name": "RPC"}],

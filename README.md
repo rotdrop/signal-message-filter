@@ -77,7 +77,12 @@ Lookup failures are logged and forwarding continues using cached names and
 the remaining fallbacks.
 
 Transcript emails also reference their original email, including its reference
-chain. Multiple transcripts reference the same original. Explicit `[HEADERS]`
+chain. Sent Signal transcripts are recorded in the threading history, so a
+Signal reply to a transcript references the transcript email. This requires
+successful Signal and email delivery and `listAccounts` access to resolve the
+gateway's own Signal identity. Already completed transcripts from older versions
+cannot be linked retroactively because their sent Signal timestamps were not
+stored. Multiple transcripts reference the same original. Explicit `[HEADERS]`
 values take precedence for forwarded messages; a configured `Message-ID` must
 be unique for each original message. Existing queued jobs without an original
 email ID cannot be threaded this way. Thread display depends on the mail client.

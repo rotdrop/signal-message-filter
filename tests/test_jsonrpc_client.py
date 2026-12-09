@@ -6,7 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from signal_message_filter.jsonrpc_client import SignalRpcClient, SignalRpcError
+from signal_message_filter.jsonrpc_client import (
+    SignalRpcClient, SignalRpcError, SignalRpcResponseError,
+)
 
 
 def notification(text):
@@ -95,3 +97,33 @@ class SignalRpcTests(unittest.TestCase):
                 with patch.object(self.client, "request", return_value=result):
                     with self.assertRaises(SignalRpcError):
                         self.client.list_contacts()
+
+    def test_send_returns_timestamp_only_after_success(self):
+        with patch.object(self.client, "request", return_value={
+            "timestamp": 1700000001000, "results": [{"type": "SUCCESS"}],
+        }) as request:
+            self.assertEqual(self.client.send_message(recipient="+456"), 1700000001000)
+        request.assert_called_once_with("send", {"message": "", "recipient": ["+456"]})
+        with patch.object(self.client, "request", return_value={
+            "timestamp": 1700000001000, "results": [{"type": "UNREGISTERED_FAILURE"}],
+        }):
+            with self.assertRaises(SignalRpcResponseError):
+                self.client.send_message(recipient="+456")
+
+    def test_account_identifiers_selects_configured_account(self):
+        for key in ("aci", "uuid"):
+            with self.subTest(key=key):
+                with patch.object(self.client, "request", return_value=[
+                    {"number": "+999", key: "other-uuid"},
+                    {"number": "+123", key: "own-uuid"},
+                ]) as request:
+                    self.assertEqual(self.client.account_identifiers(), {"+123", "own-uuid"})
+                request.assert_called_once_with("listAccounts")
+
+    def test_invalid_account_responses_are_explicit(self):
+        for result in ({}, [None], [], [{"number": "+123"}],
+                       [{"number": "+123", "aci": 42}]):
+            with self.subTest(result=result):
+                with patch.object(self.client, "request", return_value=result):
+                    with self.assertRaises(SignalRpcError):
+                        self.client.account_identifiers()

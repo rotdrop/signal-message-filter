@@ -103,6 +103,7 @@ class SignalMessageFilterDaemon:
         self.folders_ready = False
         self.contact_names = {}
         self.contacts_refresh_at = 0
+        self.own_identifiers = None
 
     def run(self):
         self.signal_client = self.client_factory(self.settings)
@@ -436,6 +437,7 @@ class SignalMessageFilterDaemon:
                 "created": self.clock(),
                 "target": target,
                 "conversation": conversation_id,
+                "conversations": sorted(conversations),
                 "source": source,
                 "quoteTimestamp": timestamp,
                 "quoteAuthor": author,
@@ -544,7 +546,7 @@ class SignalMessageFilterDaemon:
             )
             try:
                 target = job["target"]
-                self.signal_client.send_message(
+                sent_timestamp = self.signal_client.send_message(
                     recipient=target.get("recipient"),
                     group_id=target.get("group_id"),
                     note_to_self=target.get("note_to_self", False),
@@ -553,6 +555,11 @@ class SignalMessageFilterDaemon:
                     quote_author=job["quoteAuthor"] if self.settings.quote else None,
                 )
                 job["signalSent"] = True
+                if type(sent_timestamp) is int and sent_timestamp > 0:
+                    job["signalTimestamp"] = sent_timestamp
+                else:
+                    log.warning("Cannot record transcript threading for %s: "
+                                "send response has no valid timestamp", key)
                 if self.jobs:
                     self.jobs.put(key, job)
             except SignalRpcResponseError as error:
@@ -587,6 +594,37 @@ class SignalMessageFilterDaemon:
                 log.error("Cannot email transcript for %s: %s", key, error)
         elif not self.settings.send_mail:
             job["emailSent"] = True
+
+        if (self.history is not None and job.get("signalTimestamp")
+                and job.get("emailSent") and self.settings.send_mail
+                and job.get("transcriptMessageId") and not job.get("historySaved")):
+            if self.own_identifiers is None:
+                try:
+                    self.own_identifiers = self.signal_client.account_identifiers()
+                except (SignalRpcError, OSError) as error:
+                    log.error("Cannot resolve transcript author for %s: %s", key, error)
+                    return
+            target = job["target"]
+            conversations = job.get("conversations") or (
+                ["group:" + target["group_id"]] if target.get("group_id") else
+                ["note-to-self"] if target.get("note_to_self") else
+                ["direct:" + target["recipient"]]
+            )
+            references = (
+                _references(job.get("originalReferences", ""), job["originalMessageId"])
+                if job.get("originalMessageId") else ""
+            )
+            try:
+                self.history.put(
+                    self.settings.signal_number, job["signalTimestamp"], conversations,
+                    self.own_identifiers, job["transcriptMessageId"], references,
+                )
+            except sqlite3.Error as error:
+                log.error("Cannot save transcript threading history for %s: %s", key, error)
+                return
+            job["historySaved"] = True
+            if self.jobs:
+                self.jobs.put(key, job)
 
         if job.get("signalSent") and job.get("emailSent"):
             job["completed"] = True

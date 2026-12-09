@@ -16,6 +16,7 @@ class FakeSignalClient:
 
     def send_message(self, **kwargs):
         self.sent.append(kwargs)
+        return 1700000001000 + len(self.sent)
 
     def list_contacts(self):
         return []
