@@ -40,8 +40,9 @@ are available in `[MAIL] mailfrom` for transcript emails. Set a heading
 empty to omit it. Jobs queued by an older version have no stored group name.
 
 `[REPLY] template` controls the Signal reply and accepts `{transcript}`,
-`{part}`, `{index}`, `{count}`, literal UTF-8, `\n`, `\uXXXX` and `\UXXXXXXXX`
-escapes. Use `\\` for a literal backslash.
+`{part}`, `{index}`, `{count}`, `{senderName}` and `{senderId}` (the original
+voice-message author). It also accepts literal UTF-8, `\n`, `\uXXXX` and
+`\UXXXXXXXX` escapes. Use `\\` for a literal backslash.
 
 When email and transcription are enabled, the original email receives a
 `Message-ID` and transcript emails reference it in `In-Reply-To` and

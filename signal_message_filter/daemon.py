@@ -406,6 +406,8 @@ class SignalMessageFilterDaemon:
                 part=" ({}/{})".format(job["index"], job["count"]) if job["count"] > 1 else "",
                 index=job["index"],
                 count=job["count"],
+                senderName=job["senderName"],
+                senderId=job["sender"] or "",
             )
             try:
                 target = job["target"]

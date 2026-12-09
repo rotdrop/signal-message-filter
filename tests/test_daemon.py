@@ -205,6 +205,32 @@ class DaemonDeliveryTests(unittest.TestCase):
         replacements = daemon._transcript_replacements(job)
         self.assertEqual(replacements["{groupName}"], "")
 
+    def test_signal_reply_template_expands_original_sender(self):
+        settings = Settings(
+            signal_number="+123",
+            send_mail=False,
+            reply_template="Transcript{part} from {senderName} ({senderId}):\n{transcript}",
+        )
+        daemon = SignalMessageFilterDaemon(settings)
+        daemon.signal_client = FakeSignalClient()
+        job = {
+            "target": {"group_id": "group"},
+            "sender": "+456",
+            "senderName": "Alice",
+            "quoteTimestamp": 1700000000000,
+            "quoteAuthor": "+456",
+            "index": 2,
+            "count": 3,
+            "signalSent": False,
+            "emailSent": False,
+        }
+        daemon._deliver_transcript("job", job, "Hallo {senderName}")
+        self.assertEqual(
+            daemon.signal_client.sent[0]["message"],
+            "Transcript (2/3) from Alice (+456):\nHallo {senderName}",
+        )
+        self.assertEqual(daemon.signal_client.sent[0]["quote_author"], "+456")
+
     def test_group_name_is_persisted_with_voice_job(self):
         with tempfile.TemporaryDirectory() as directory:
             attachments = Path(directory) / "attachments"
