@@ -1,0 +1,13 @@
+[Unit]
+Description=Signal message filter for %i
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/signal-message-filter --config-file /etc/signal-message-filter/%i.ini
+Restart=on-failure
+User=signal-cli
+Group=signal-cli
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
