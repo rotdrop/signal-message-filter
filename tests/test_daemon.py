@@ -338,11 +338,12 @@ class DaemonDeliveryTests(unittest.TestCase):
                         },
                     },
                 }
-                with patch("signal_message_filter.email.smtplib.SMTP", FakeSMTP):
+                with patch("signal_message_filter.email.smtplib.SMTP", FakeSMTP), \
+                        patch("socket.getfqdn", return_value="long-hostname-for-testing.example.com"):
                     with patch.object(daemon, "_upload"):
                         daemon.handle_event(event)
                     original = FakeSMTP.messages[0]
-                    original_id = str(original["Message-ID"])
+                    original_id = str(original["Message-ID"]).strip()
                     self.assertTrue(original_id.startswith("<"))
                     self.assertTrue(original_id.endswith(">"))
                     if configured_id:
@@ -363,9 +364,9 @@ class DaemonDeliveryTests(unittest.TestCase):
                 self.assertNotIn(original_id, transcript_ids)
                 self.assertEqual(len(FakeSMTP.messages), 3)
                 for message in FakeSMTP.messages[1:]:
-                    self.assertEqual(str(message["In-Reply-To"]), original_id)
-                    self.assertEqual(str(message["References"]), original_id)
-                    self.assertIn(str(message["Message-ID"]), transcript_ids)
+                    self.assertEqual(str(message["In-Reply-To"]).strip(), original_id)
+                    self.assertEqual(str(message["References"]).strip(), original_id)
+                    self.assertIn(str(message["Message-ID"]).strip(), transcript_ids)
 
     def test_older_transcription_jobs_do_not_invent_parent(self):
         email = FakeEmail()
