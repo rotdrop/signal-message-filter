@@ -114,6 +114,20 @@ class SignalRpcClient:
                 raise SignalRpcError("listContacts: invalid contact name or identifier")
         return contacts
 
+    def account_identifiers(self):
+        accounts = self.request("listAccounts")
+        if not isinstance(accounts, list):
+            raise SignalRpcError("listAccounts: expected a list of accounts")
+        for account in accounts:
+            if not isinstance(account, dict):
+                raise SignalRpcError("listAccounts: invalid account")
+            if account.get("number") == self.account:
+                aci = account.get("aci") or account.get("uuid")
+                if not isinstance(aci, str) or not aci:
+                    raise SignalRpcError("listAccounts: account has no ACI")
+                return {self.account, aci}
+        raise SignalRpcError("listAccounts: configured account not found")
+
     def send_message(self, recipient=None, group_id=None, note_to_self=False,
                      message="", attachment=None, quote_timestamp=None, quote_author=None):
         params = {"message": message}
@@ -133,3 +147,4 @@ class SignalRpcClient:
         for item in result.get("results", []):
             if item.get("type") != "SUCCESS":
                 raise SignalRpcResponseError("send: {}".format(item))
+        return result.get("timestamp")
