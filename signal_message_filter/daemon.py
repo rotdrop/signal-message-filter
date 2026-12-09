@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 import uuid
+from dataclasses import replace
 
 from .email import send_email
 from .jsonrpc_client import SignalRpcClient, SignalRpcError, SignalRpcResponseError
@@ -224,7 +225,15 @@ class SignalMessageFilterDaemon:
         )
         if self.settings.send_mail:
             try:
-                mail_settings = replacements and self.settings
+                mail_settings = replace(
+                    self.settings,
+                    mail_from=replace_placeholders(
+                        self.settings.mail_from, replacements
+                    ),
+                    mail_subject=replace_placeholders(
+                        self.settings.mail_subject, replacements
+                    ),
+                )
                 self.email_sender(
                     mail_settings, text, attachments, headers=headers
                 )

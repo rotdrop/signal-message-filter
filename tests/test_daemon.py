@@ -24,6 +24,41 @@ class FakeEmail:
 
 
 class DaemonDeliveryTests(unittest.TestCase):
+    def test_original_email_expands_sender_and_subject_templates(self):
+        settings = Settings(
+            signal_number="+123",
+            send_mail=True,
+            mail_from="signal+{senderId}@example.com",
+            mail_subject="Message from {senderName} at {timestampRaw}",
+            recipients="to@example.com",
+            smtp_server="smtp.example.com",
+        )
+        email = FakeEmail()
+        daemon = SignalMessageFilterDaemon(
+            settings, jobs=None, email_sender=email
+        )
+        daemon.signal_client = FakeSignalClient()
+
+        daemon.handle_event({
+            "account": "+123",
+            "envelope": {
+                "sourceNumber": "+456",
+                "sourceName": "Alice",
+                "dataMessage": {
+                    "timestamp": 1700000000000,
+                    "message": "Hello",
+                },
+            },
+        })
+
+        mail_settings = email.calls[0][0][0]
+        self.assertEqual(mail_settings.mail_from, "signal++456@example.com")
+        self.assertEqual(
+            mail_settings.mail_subject,
+            "Message from Alice at 1700000000000",
+        )
+        self.assertEqual(settings.mail_from, "signal+{senderId}@example.com")
+
     def test_retry_tracks_signal_and_email_independently(self):
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(
