@@ -543,6 +543,7 @@ class SignalMessageFilterDaemon:
                 count=job["count"],
                 senderName=job["senderName"],
                 senderId=job["sender"] or "",
+                timestamp=job["timestampText"],
             )
             try:
                 target = job["target"]
