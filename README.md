@@ -42,9 +42,10 @@ empty to omit it. Jobs queued by an older version have no stored group name.
 above the transcript.
 
 `[REPLY] template` controls the Signal reply and accepts `{transcript}`,
-`{part}`, `{index}`, `{count}`, `{senderName}` and `{senderId}` (the original
-voice-message author). It also accepts literal UTF-8, `\n`, `\uXXXX` and
-`\UXXXXXXXX` escapes. Use `\\` for a literal backslash.
+`{part}`, `{index}`, `{count}`, `{senderName}`, `{senderId}` and `{timestamp}`
+(the original voice-message author and timestamp). The timestamp uses
+`[OTHER] timeformat` and the local timezone. The template also accepts literal
+UTF-8, `\n`, `\uXXXX` and `\UXXXXXXXX` escapes. Use `\\` for a literal backslash.
 
 Forwarded messages receive a `Message-ID`. Signal replies are threaded using
 `In-Reply-To` and `References` when the quoted message was previously forwarded

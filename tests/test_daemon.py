@@ -1,3 +1,4 @@
+import datetime
 import tempfile
 import unittest
 from email import policy
@@ -285,11 +286,12 @@ class DaemonDeliveryTests(unittest.TestCase):
         replacements = daemon._transcript_replacements(job)
         self.assertEqual(replacements["{groupName}"], "")
 
-    def test_signal_reply_template_expands_original_sender(self):
+    def test_signal_reply_template_expands_original_message_metadata(self):
         settings = Settings(
             signal_number="+123",
             send_mail=False,
-            reply_template="Transcript{part} from {senderName} ({senderId}):\n{transcript}",
+            reply_template="Transcript{part} from {senderName} ({senderId}) "
+                           "at {timestamp}:\n{transcript}",
         )
         daemon = SignalMessageFilterDaemon(settings)
         daemon.signal_client = FakeSignalClient()
@@ -297,6 +299,7 @@ class DaemonDeliveryTests(unittest.TestCase):
             "target": {"group_id": "group"},
             "sender": "+456",
             "senderName": "Alice",
+            "timestampText": "2023-11-14",
             "quoteTimestamp": 1700000000000,
             "quoteAuthor": "+456",
             "index": 2,
@@ -307,7 +310,7 @@ class DaemonDeliveryTests(unittest.TestCase):
         daemon._deliver_transcript("job", job, "Hallo {senderName}")
         self.assertEqual(
             daemon.signal_client.sent[0]["message"],
-            "Transcript (2/3) from Alice (+456):\nHallo {senderName}",
+            "Transcript (2/3) from Alice (+456) at 2023-11-14:\nHallo {senderName}",
         )
         self.assertEqual(daemon.signal_client.sent[0]["quote_author"], "+456")
 
@@ -347,10 +350,14 @@ class DaemonDeliveryTests(unittest.TestCase):
                 transcription_enabled=True,
                 spool_dir=str(Path(directory) / "spool"),
                 state_file=str(Path(directory) / "jobs.json"),
+                time_format="%Y/%m/%d %H:%M",
+                reply_template="At {timestamp}: {transcript}",
             )
             jobs = JobStore(settings.state_file)
             daemon = SignalMessageFilterDaemon(settings, jobs=jobs)
-            with patch.object(daemon, "_upload"):
+            with patch.object(daemon, "_upload"), \
+                    patch("signal_message_filter.daemon.local_timezone",
+                          return_value=datetime.timezone.utc):
                 daemon.handle_event({
                     "account": "+123",
                     "envelope": {
@@ -369,6 +376,12 @@ class DaemonDeliveryTests(unittest.TestCase):
             restored = JobStore(settings.state_file)
             self.assertEqual(restored.jobs["1700000000000-voice"]["groupName"], "Friends")
             self.assertIsNone(restored.jobs["1700000000000-voice"]["originalMessageId"])
+            daemon.signal_client = FakeSignalClient()
+            daemon._deliver_transcript(
+                "1700000000000-voice", restored.jobs["1700000000000-voice"], "Hello"
+            )
+            self.assertEqual(daemon.signal_client.sent[0]["message"],
+                             "At 2023/11/14 22:13: Hello")
 
     def test_transcripts_reference_original_email_after_restart(self):
         class FakeSMTP:
