@@ -85,9 +85,12 @@ successful Signal and email delivery and `listAccounts` access to resolve the
 gateway's own Signal identity. Already completed transcripts from older versions
 cannot be linked retroactively because their sent Signal timestamps were not
 stored. Multiple transcripts reference the same original. Explicit `[HEADERS]`
-values take precedence for forwarded messages and support `{receiverId}` for
-the local Signal account (for example, `X-Signal-Forwarded-For = {receiverId}`);
-a configured `Message-ID` must be unique for each original message. Existing
+values apply to both forwarded messages and transcript emails, with the
+corresponding message's placeholders (for example,
+`X-Signal-Forwarded-For = {receiverId}`). They take precedence for forwarded
+messages, where a configured `Message-ID` must be unique for each original.
+Transcript emails instead use their own `Message-ID`, `In-Reply-To` and
+`References` to preserve threading, regardless of configured values. Existing
 queued jobs without an original email ID cannot be threaded this way. Thread
 display depends on the mail client.
 If the original SMTP submission fails, the transcript may reference an email

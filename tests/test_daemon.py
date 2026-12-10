@@ -411,7 +411,10 @@ class DaemonDeliveryTests(unittest.TestCase):
                     send_mail=True, transcription_enabled=True,
                     mail_from="bot@example.com", recipients="user@example.com",
                     smtp_server="smtp.example.com",
-                    headers=(("message-id", configured_id),) if configured_id else (),
+                    headers=(
+                        ("X-Signal-Forwarded-For", "{receiverId}"),
+                        ("X-Signal-Sender", "{senderName} ({senderId})"),
+                    ) + ((("message-id", configured_id),) if configured_id else ()),
                     spool_dir=str(Path(directory) / "spool"),
                     state_file=str(Path(directory) / "jobs.json"),
                 )
@@ -442,6 +445,8 @@ class DaemonDeliveryTests(unittest.TestCase):
                     if configured_id:
                         self.assertEqual(original_id, configured_id)
                     self.assertEqual(len(original.get_all("Message-ID")), 1)
+                    self.assertEqual(original["X-Signal-Forwarded-For"], "+123")
+                    self.assertEqual(original["X-Signal-Sender"], "Alice (+456)")
 
                     jobs = JobStore(settings.state_file)
                     daemon = SignalMessageFilterDaemon(settings, jobs=jobs)
@@ -460,6 +465,47 @@ class DaemonDeliveryTests(unittest.TestCase):
                     self.assertEqual(str(message["In-Reply-To"]).strip(), original_id)
                     self.assertEqual(str(message["References"]).strip(), original_id)
                     self.assertIn(str(message["Message-ID"]).strip(), transcript_ids)
+                    self.assertEqual(message["X-Signal-Forwarded-For"], "+123")
+                    self.assertEqual(message["X-Signal-Sender"], "Alice (+456)")
+
+    def test_transcript_configured_headers_do_not_override_threading(self):
+        email = FakeEmail()
+        daemon = SignalMessageFilterDaemon(
+            Settings(signal_number="+123", headers=(
+                ("message-id", "<configured@example.com>"),
+                ("in-reply-to", "<other@example.com>"),
+                ("REFERENCES", "<other@example.com>"),
+                ("X-Quote", "{quotedAuthorName}:{quotedMessageId}"),
+                ("X-Empty", ""),
+            )),
+            email_sender=email,
+        )
+        daemon.signal_client = FakeSignalClient()
+        job = {
+            "target": {"recipient": "+456"}, "conversation": "+456",
+            "sender": "+456", "senderName": "Alice",
+            "timestamp": 1700000000000, "timestampText": "2023-11-14",
+            "quoteTimestamp": 1700000000000, "quoteAuthor": "+456",
+            "index": 1, "count": 1, "signalSent": False, "emailSent": False,
+            "originalMessageId": "<original@example.com>",
+            "originalReferences": "<root@example.com>",
+            "transcriptMessageId": "<transcript@example.com>",
+        }
+        daemon._deliver_transcript("job", job, "Hallo")
+        self.assertEqual(email.calls[0][1]["headers"], {
+            "X-Quote": "Alice:1700000000000",
+            "Message-ID": "<transcript@example.com>",
+            "In-Reply-To": "<original@example.com>",
+            "References": "<root@example.com> <original@example.com>",
+        })
+
+        del job["originalMessageId"]
+        del job["transcriptMessageId"]
+        job["emailSent"] = False
+        daemon._deliver_transcript("old-job", job, "Hallo")
+        self.assertEqual(email.calls[1][1]["headers"], {
+            "X-Quote": "Alice:1700000000000",
+        })
 
     def test_older_transcription_jobs_do_not_invent_parent(self):
         email = FakeEmail()

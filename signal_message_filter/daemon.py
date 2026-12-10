@@ -271,11 +271,14 @@ class SignalMessageFilterDaemon:
             text += "\n\n-- \n" + replace_placeholders(
                 self.settings.mail_signature, replacements
             )
-        headers = {
+        headers = self._configured_headers(replacements)
+        return text, replacements, headers
+
+    def _configured_headers(self, replacements):
+        return {
             name: replace_placeholders(value, replacements)
             for name, value in self.settings.headers if value
         }
-        return text, replacements, headers
 
     def _spool_attachment(self, attachment, timestamp, index):
         identifier = attachment["file"].rsplit(os.sep, 1)[-1]
@@ -571,7 +574,11 @@ class SignalMessageFilterDaemon:
         if not job.get("emailSent") and self.settings.send_mail:
             try:
                 replacements = self._transcript_replacements(job)
-                headers = {}
+                headers = {
+                    name: value
+                    for name, value in self._configured_headers(replacements).items()
+                    if name.lower() not in ("message-id", "in-reply-to", "references")
+                }
                 if job.get("transcriptMessageId"):
                     headers["Message-ID"] = job["transcriptMessageId"]
                 if job.get("originalMessageId"):
