@@ -112,6 +112,52 @@ Use signal-cli daemon mode with a Unix socket. The default socket is
 `$XDG_RUNTIME_DIR/signal-cli/socket`; configure `[SIGNAL] rpcsocket` to match.
 Do not use `--receive-mode=manual` and do not pass `--ignore-attachments`.
 
+## Optional email encryption
+
+Install GnuPG (`gpg`, for example `apt install gnupg` on Debian/Ubuntu), then
+enable encryption and map each address in `addr_list` to its public-key file:
+
+```ini
+[MAIL]
+encrypt = True
+addr_list = alice@example.com, bob@example.com
+
+[GPG_KEYS]
+alice@example.com = $HOME/.config/signal-message-filter/alice.asc
+bob@example.com = $HOME/.config/signal-message-filter/bob.asc
+```
+
+Obtain and verify each recipient's public key independently. Export one primary
+key, including its subkeys, per file (for example
+`gpg --armor --export FINGERPRINT > alice.asc`). ASCII-armored and binary exports
+are supported; paths expand `$VARIABLES` and `~`. Address matching is
+case-insensitive. Files must be readable by the service user. The configured file
+is the authority for that address; its key's user IDs need not match the address.
+No private keys are needed on the forwarding service.
+
+When enabled, original forwards, transcript emails and `--test-email` are sent
+separately to each recipient as PGP/MIME, encrypting the body and all included
+attachments. Each recipient needs only their own private key and an
+OpenPGP-capable mail client. Encryption uses an isolated temporary keyring,
+without changing the user's keyring or downloading keys. Signing is not included.
+The default `encrypt = False` preserves unencrypted delivery.
+
+If a key is missing, unreadable, expired, revoked or otherwise unusable (or GnuPG
+cannot encrypt), that recipient receives a plaintext failure notification with
+a generic subject, no original content, attachments, custom headers or threading
+headers. Other recipients still receive their encrypted copies. A successfully
+sent notification counts as delivery; fixing its key does not automatically
+resend the original message. SMTP failures are logged, and transcript retries
+persist successful recipients individually, including notifications, so they are
+not deliberately sent again after a restart. Original forwards have no retry
+queue. `--test-email` reports encrypted deliveries and notifications separately.
+
+Email headers, including the configured sender, subject and threading identifiers,
+remain visible on encrypted messages. Notifications retain the configured sender;
+use a sender address without Signal-specific placeholders to avoid exposing
+metadata there. Encryption does not protect local attachments/spool files or data
+sent to Nextcloud.
+
 ## Nextcloud setup
 
 Set `[NEXTCLOUD] url`, `user`, and either `password` or `passwordfile`.

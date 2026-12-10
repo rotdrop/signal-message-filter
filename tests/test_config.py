@@ -7,6 +7,26 @@ from signal_message_filter.config import ConfigurationError, load_settings
 
 
 class ConfigTests(unittest.TestCase):
+    def test_optional_encryption_and_per_recipient_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.ini"
+            basic = "[SIGNAL]\nsignalnumber = +123\n[SWITCHES]\nsendmail = False\n"
+            path.write_text(basic)
+            self.assertFalse(load_settings(path).encrypt_mail)
+            path.write_text(
+                basic + "[MAIL]\nencrypt = True\n[GPG_KEYS]\n"
+                "Alice@example.com = ~/alice.asc\n"
+                "bob@example.com = $HOME/bob.asc\n"
+                "missing@example.com =\n",
+            )
+            settings = load_settings(path)
+            self.assertTrue(settings.encrypt_mail)
+            self.assertEqual(settings.gpg_keys, (
+                ("alice@example.com", os.path.expanduser("~/alice.asc")),
+                ("bob@example.com", os.path.expandvars("$HOME/bob.asc")),
+                ("missing@example.com", ""),
+            ))
+
     def test_transcript_heading_defaults_and_can_be_omitted(self):
         for option, expected in (("", "Transcript:"), ("transcriptheading =\n", "")):
             with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:

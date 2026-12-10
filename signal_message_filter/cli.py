@@ -59,11 +59,17 @@ def main(argv=None):
     )
     if args.test_email:
         try:
-            send_email(settings, "This is a test email from signal-message-filter.")
+            deliveries = send_email(settings, "This is a test email from signal-message-filter.")
         except (smtplib.SMTPException, OSError, ValueError) as error:
             print("Test email failed: {}".format(error), file=sys.stderr)
             return 1
-        print("Test email sent")
+        if deliveries:
+            print("Test email: {} encrypted, {} encryption-failure notifications sent".format(
+                sum(outcome == "encrypted" for outcome in deliveries.values()),
+                sum(outcome == "notification" for outcome in deliveries.values()),
+            ))
+        else:
+            print("Test email sent")
         return 0
 
     nextcloud = None
