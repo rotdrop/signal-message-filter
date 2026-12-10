@@ -471,12 +471,14 @@ class HistoryTests(unittest.TestCase):
                 ("message-id", "<configured@example.org>"),
                 ("in-reply-to", "<other@example.org>"),
                 ("references", "<custom@example.org>"),
+                ("X-Signal-Forwarded-For", "{receiverId}"),
             ))
             daemon.handle_event(sent(200, {"id": 100, "authorUuid": "alice-uuid"}))
             self.assertEqual(messages[-1], {
                 "message-id": "<configured@example.org>",
                 "in-reply-to": "<other@example.org>",
                 "references": "<custom@example.org>",
+                "X-Signal-Forwarded-For": "+123",
             })
             daemon.settings = Settings(signal_number="+123", headers=(
                 ("in-reply-to", "<other@example.org>"),
