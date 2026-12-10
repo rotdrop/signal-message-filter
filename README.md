@@ -35,9 +35,10 @@ For transcript emails, `[REPLY] emailsubject`, `bodyheading`, `quoteheading`,
 `{groupId}`, `{timestamp}`, `{timestampRaw}`, `{quotedAuthorName}`,
 `{quotedAuthorId}` and `{quotedMessageId}`. Here sender and quote refer to
 the original voice message; `{conversationId}` identifies its conversation
-and `{replyAuthorId}` identifies the local Signal account. The same values
-are available in `[MAIL] mailfrom` for transcript emails. Set a heading
-empty to omit it. Jobs queued by an older version have no stored group name.
+and `{replyAuthorId}` and `{receiverId}` identify the local Signal account.
+The same values are available in `[MAIL] mailfrom` for transcript emails. Set
+a heading empty to omit it. Jobs queued by an older version have no stored
+group name.
 `transcriptheading` defaults to `Transcript:`; set it empty to omit the label
 above the transcript.
 
@@ -84,9 +85,11 @@ successful Signal and email delivery and `listAccounts` access to resolve the
 gateway's own Signal identity. Already completed transcripts from older versions
 cannot be linked retroactively because their sent Signal timestamps were not
 stored. Multiple transcripts reference the same original. Explicit `[HEADERS]`
-values take precedence for forwarded messages; a configured `Message-ID` must
-be unique for each original message. Existing queued jobs without an original
-email ID cannot be threaded this way. Thread display depends on the mail client.
+values take precedence for forwarded messages and support `{receiverId}` for
+the local Signal account (for example, `X-Signal-Forwarded-For = {receiverId}`);
+a configured `Message-ID` must be unique for each original message. Existing
+queued jobs without an original email ID cannot be threaded this way. Thread
+display depends on the mail client.
 If the original SMTP submission fails, the transcript may reference an email
 that was not delivered.
 

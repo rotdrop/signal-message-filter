@@ -242,6 +242,7 @@ class SignalMessageFilterDaemon:
             parent[2] if parent else None,
         )
         replacements = {
+            "{receiverId}": self.settings.signal_number,
             "{senderId}": author or "",
             "{senderName}": sender_name,
             "{groupId}": group_id,
@@ -513,6 +514,7 @@ class SignalMessageFilterDaemon:
             "{quotedAuthorName}": job["senderName"],
             "{quotedMessageId}": str(job["quoteTimestamp"]),
             "{replyAuthorId}": self.settings.signal_number,
+            "{receiverId}": self.settings.signal_number,
         }
 
     def _render_transcript_email(self, job, transcript, replacements):

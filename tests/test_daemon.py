@@ -246,7 +246,7 @@ class DaemonDeliveryTests(unittest.TestCase):
             transcript_email_subject="Sprachnachricht von {senderName} ({senderId})",
             transcript_body_heading="Gruppe {groupName} ({groupId}), {timestampRaw}",
             transcript_quote_heading="Antwort an {quotedAuthorName} ({quotedAuthorId}), "
-                                   "{quotedMessageId}; Bot {replyAuthorId}",
+                                   "{quotedMessageId}; Bot {replyAuthorId}/{receiverId}",
             transcript_mail_signature="Transkription von {senderName} ({senderId})",
         )
         email = FakeEmail()
@@ -276,7 +276,7 @@ class DaemonDeliveryTests(unittest.TestCase):
         self.assertEqual(
             args[1],
             "Gruppe Friends (group), 1700000000000\n\n"
-            "Antwort an Alice (+456), 1700000000000; Bot +123\n\n"
+            "Antwort an Alice (+456), 1700000000000; Bot +123/+123\n\n"
             "Transcript:\nHallo\n\n-- \nTranskription von Alice (+456)",
         )
         self.assertEqual(daemon.signal_client.sent[0]["quote_author"], "+456")
