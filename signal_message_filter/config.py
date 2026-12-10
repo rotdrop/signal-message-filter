@@ -43,6 +43,8 @@ class Settings:
     smtp_user: str = ""
     smtp_password: str = ""
     max_attachment_size: float = 5.0
+    encrypt_mail: bool = False
+    gpg_keys: Tuple[Tuple[str, str], ...] = ()
 
     transcription_enabled: bool = False
     nextcloud_url: str = ""
@@ -199,6 +201,11 @@ def load_settings(config_file=None, signal_account=None):
             smtp_user=mail.get("smtpuser", ""),
             smtp_password=mail.get("smtppassword", ""),
             max_attachment_size=float(mail.get("max_attachmentsize", "5")),
+            encrypt_mail=mail.getboolean("encrypt", fallback=False),
+            gpg_keys=tuple(
+                (address.casefold(), expand_path(path or ""))
+                for address, path in config.items("GPG_KEYS")
+            ) if config.has_section("GPG_KEYS") else (),
             transcription_enabled=transcription,
             nextcloud_url=nc.get("url", "").rstrip("/"),
             nextcloud_user=nc.get("user", ""),

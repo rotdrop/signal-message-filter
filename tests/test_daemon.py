@@ -1,4 +1,5 @@
 import datetime
+import smtplib
 import tempfile
 import unittest
 from email import policy
@@ -32,6 +33,63 @@ class FakeEmail:
 
 
 class DaemonDeliveryTests(unittest.TestCase):
+    def test_encrypted_transcript_retries_only_unsent_recipients_after_restart(self):
+        attempts = []
+
+        class SMTP:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def starttls(self):
+                pass
+
+            def sendmail(self, sender, recipients, text):
+                attempts.append(recipients[0])
+                if recipients[0] == "bob@example.com" and attempts.count(recipients[0]) == 1:
+                    raise smtplib.SMTPRecipientsRefused({recipients[0]: (450, b"Try again")})
+                return {}
+
+            def quit(self):
+                pass
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(
+                signal_number="+123", mail_from="bot@example.com",
+                recipients="alice@example.com,bob@example.com", encrypt_mail=True,
+                smtp_server="smtp.example.com", state_file=str(Path(directory) / "jobs.json"),
+            )
+            jobs = JobStore(settings.state_file)
+            job = {
+                "target": {"recipient": "+456"}, "conversation": "+456",
+                "sender": "+456", "senderName": "Alice", "timestamp": 1700000000000,
+                "timestampText": "2023-11-14", "quoteTimestamp": 1700000000000,
+                "quoteAuthor": "+456", "index": 1, "count": 1,
+                "signalSent": False, "emailSent": False,
+            }
+            jobs.put("job", job)
+            daemon = SignalMessageFilterDaemon(settings, jobs=jobs)
+            daemon.signal_client = FakeSignalClient()
+            with patch("signal_message_filter.email.smtplib.SMTP", SMTP):
+                daemon._deliver_transcript("job", job, "Private transcript")
+                self.assertFalse(job["emailSent"])
+                self.assertEqual(job["emailDeliveries"], {"alice@example.com": "notification"})
+                self.assertNotIn("completed", job)
+                reloaded = JobStore(settings.state_file)
+                pending = dict(reloaded.items())["job"]
+                restarted = SignalMessageFilterDaemon(settings, jobs=reloaded)
+                restarted.signal_client = FakeSignalClient()
+                restarted._deliver_transcript("job", pending, "Private transcript")
+            self.assertEqual(attempts, ["alice@example.com", "bob@example.com", "bob@example.com"])
+            self.assertTrue(pending["completed"])
+            self.assertEqual(pending["emailDeliveries"], {
+                "alice@example.com": "notification", "bob@example.com": "notification",
+            })
+            self.assertEqual(len(daemon.signal_client.sent), 1)
+            self.assertEqual(restarted.signal_client.sent, [])
+
     def test_original_multiline_quote_keeps_transcript_separate_from_reply(self):
         cases = [
             ("Transcript from Alice:\nHello world.",

@@ -586,6 +586,17 @@ class SignalMessageFilterDaemon:
                     headers["References"] = _references(
                         job.get("originalReferences", ""), job["originalMessageId"]
                     )
+                delivery_options = {}
+                if self.settings.encrypt_mail:
+                    def record_delivery(recipient, outcome):
+                        job.setdefault("emailDeliveries", {})[recipient] = outcome
+                        if self.jobs:
+                            self.jobs.put(key, job)
+
+                    delivery_options = {
+                        "delivered_recipients": job.get("emailDeliveries", {}),
+                        "on_delivery": record_delivery,
+                    }
                 self.email_sender(
                     replace(self.settings, mail_from=replace_placeholders(
                         self.settings.mail_from, replacements
@@ -596,6 +607,7 @@ class SignalMessageFilterDaemon:
                     subject=replace_placeholders(
                         self.settings.transcript_email_subject, replacements
                     ),
+                    **delivery_options,
                 )
                 job["emailSent"] = True
                 if self.jobs:
